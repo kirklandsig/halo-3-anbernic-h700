@@ -19,8 +19,10 @@
 
 ## Frame rate (RG CubeXX, last updated 2026-12-05)
 
-- Sierra 117 jungle at 480x270, handheld detail settings: 10.5 fps (95 ms per frame, worst 98 ms). It was 0.6 fps
-  on the first day of tuning. Goal: 30 fps including the lows.
+- Sierra 117 jungle at 480x270, handheld detail settings: 11.0 fps (91 ms per frame).
+- The Covenant, opening battle (the harder benchmark from 2026-12-05 evening): 8.2 fps (123 ms per frame).
+- It was 0.6 fps on the first day of tuning. Goal: 30 fps including the lows. Current walls: GPU time (the Mali-G31
+  has one shader core), the Mali driver's CPU cost per draw, and memory (1 GB shared by CPU and GPU).
 
 ## Documentation
 

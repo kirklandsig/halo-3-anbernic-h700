@@ -1,7 +1,55 @@
 # Devlog: Halo 3 on the Allwinner H700
 
-Dated progress updates, newest first. Numbers are from the Anbernic RG CubeXX (Allwinner H700, Mali-G31) in the
-Sierra 117 jungle at the same spot, unless stated. How they are measured: [PERFORMANCE.md](PERFORMANCE.md).
+Dated progress updates, newest first. Numbers are from the Anbernic RG CubeXX (Allwinner H700, Mali-G31) at fixed
+spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The Covenant. How they are measured:
+[PERFORMANCE.md](PERFORMANCE.md).
+
+---
+
+## 2026-12-05 (evening): 11 fps in the jungle, and a harder benchmark: The Covenant
+
+![Halo 3 The Covenant on the Anbernic RG CubeXX at 8.2 fps, 480x270. The white patch on the left is the lake, a half-precision bug being fixed](screenshots/covenant-rg-cubexx-2026-12-05.png)
+
+**Numbers** (median frame time over the 10-frame windows after frame 1000; "window worst" is each window's slowest
+frame, given as the median and 95th percentile over the run):
+
+| Scene | Build | Frame time | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- | --- |
+| Sierra 117 jungle | morning's | 95.1 ms | 10.5 | 97.9 / 101.8 ms |
+| Sierra 117 jungle | this evening's | **90.6 ms** | **11.0** | 92.9 / 96.2 ms |
+| The Covenant, start of the level | this evening's | **122.5 ms** | **8.2** | 126.2 / 132.9 ms |
+
+**Where the time goes.** Three measurements at the jungle spot:
+
+- **Resolution scaling:** 480x270 95 ms, 416x234 88 ms, 320x180 79 ms. Only about 30 ms of the frame scales with
+  pixels; about 65 ms is a fixed cost (geometry, draw calls, the CPU). Going below 480x270 will not reach 30 fps and
+  would look worse, so the resolution stays.
+- **Mali hardware counters:** the GPU is busy 78% of the frame (fragment work 60%, vertex/tiler 20%). The other 22%
+  it waits for the CPU.
+- **CPU profile:** the render thread spends about half its time inside the Mali driver. About a fifth went to our own
+  backend reading every draw's vertex layout back from the upload buffer. That buffer is mapped uncached for the
+  CPU, so every read went to DRAM. The backend now reads the copy the game side already holds in normal memory:
+  **95.1 → 90.6 ms**.
+
+**Measured and dropped:** bilinear instead of trilinear texture filtering (the Mali filters trilinear at half rate).
+It made no measurable difference here, so the picture stays trilinear.
+
+**The Covenant is the new benchmark.** Sierra 117's opening is a quiet jungle. The Covenant (the eighth mission)
+starts in an open battle on a lakeshore: marines, the Arbiter, enemies firing, long views. It costs about 30% more per
+frame than the jungle. From now on numbers are reported for both.
+
+**What it surfaced:**
+
+- **Memory is the next wall.** The handhelds have 1 GB shared between the CPU and GPU. The Covenant reached ~840 MB
+  and was killed once by the kernel's out-of-memory killer. The game's own memory is 413 MB and the Mali driver holds
+  271 MB (textures, buffers, compiled shaders). Being tested now: a 128-texel texture cap, smaller upload buffers, and
+  not loading the game's optional high-resolution resource data (which the texture cap discards anyway).
+- **White water.** On the Mali the lake renders white in places. The same frames on a PC (Mesa, full precision) are
+  correct. Half-precision math overflows in the water shaders, and anything above 65504 becomes infinity, which shows
+  as white. The fix being tested: keep the water shaders at full precision and everything else at half.
+- **A measurement trap:** the first run in a new level compiles its shaders on the handheld (336 programs, 7 minutes
+  here). While it does, draws whose shaders are not ready are skipped, so that run looks faster than the game really
+  is. Numbers here come from runs with every shader present.
 
 ---
 

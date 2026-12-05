@@ -4,13 +4,18 @@
 
 - **Device:** Anbernic RG CubeXX (Allwinner H700: 4x Cortex-A53, Mali-G31 with one shader core at 696 MHz, 1 GB RAM),
   Knulli.
-- **Scene:** Sierra 117, the opening jungle, at a fixed spot reached by a scripted input file (the same view every
-  run). Other places in the level are not covered yet.
+- **Scenes:** fixed spots reached by a scripted input file (the same view every run):
+  - Sierra 117, the opening jungle (quiet, dense foliage);
+  - The Covenant, the start of the level (from 2026-12-05 evening): an open battle on a lakeshore with marines, the
+    Arbiter and enemies firing, long views. The harder of the two.
 - **Conditions:** as a game launcher runs a port: the firmware's frontend (EmulationStation) stopped, the CPU
   governor on performance, the GPU's lowest frequency pinned to its highest. All three are restored afterwards.
 - **Numbers:** the game's own frame statistics every 10 frames (`HALO3_FRAME_STATS=10`): mean frame time, median, 99th
-  percentile and the worst frame. Runs last 6-17 minutes, and the numbers come from the last windows, after shader
-  compilation and the program cache have warmed up.
+  percentile and the worst frame. Runs last 6-17 minutes. Reported: the median of the window means over the windows
+  after frame 1000, and each window's worst frame as a median and 95th percentile over the run (the lows).
+- **Warm caches only.** The first run in a new level compiles its shaders on the handheld (minutes). Draws whose
+  shaders are not ready are skipped meanwhile, which makes that run look faster than it is. Its numbers are not
+  used.
 - **No profiler in timing runs.** The renderer's pass profiler (`HALO3_GLES_PROFILE`) calls glFinish at each pass
   boundary, so it serialises the CPU and the GPU. It is used only to split a frame, never for frame rates.
 
@@ -29,7 +34,12 @@
 | `HALO3_GLES_EXPERIMENT` | mediump | half-precision fragment shaders |
 | `HALO3_READBACK_LAG` | 1 | the exposure readback uses the previous finished frame |
 
-Result: **10.5 fps, 95 ms per frame, worst 98 ms.**
+Results (2026-12-05 evening build):
+
+| Scene | Frame time | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- |
+| Sierra 117 jungle | 90.6 ms | 11.0 | 92.9 / 96.2 ms |
+| The Covenant, opening battle | 122.5 ms | 8.2 | 126.2 / 132.9 ms |
 
 ## Where a frame goes
 
@@ -58,7 +68,27 @@ By content (each set of shaders left out for 10 frames in turn, its saving):
 | Detail scale 0.5 (the 8.8 fps settings) | 114 ms |
 | Detail scale 0.35 | 106 ms |
 | Detail scale 0.25 | 95 ms |
+| 416x234 (detail 0.25) | 88 ms |
+| 320x180 (detail 0.25) | 79 ms |
+| Bilinear instead of trilinear mip filtering | no change (90.4 vs 90.6 ms) |
 | Draw distance 0.5, detail scale 0.5 | 111 ms |
 | CPU only: every draw's pixels skipped (measured at the 5.8 fps stage) | ~66 ms on the render thread (15 fps) |
 
 The CPU limit means the GPU and the CPU both have to roughly halve again for 30 fps.
+
+## GPU counters and CPU profile (jungle, 480x270, detail 0.25)
+
+- Mali hardware counters over 10 s: GPU active 78% of the time, fragment work 60%, vertex/tiler 20% (at 320x180:
+  72% / 52% / 21%). The rest of the time the GPU waits for the CPU.
+- Resolution scaling (95 / 88 / 79 ms at 480x270 / 416x234 / 320x180): about 30 ms of the frame scales with pixels,
+  about 65 ms does not.
+- CPU sampling profile: the render thread (game render submission, the Xbox GPU front end and the GLES backend on one
+  thread) spends about half its time in the Mali driver. The game thread (AI, physics, objects) and the audio mixer
+  run on other cores.
+
+## Memory (The Covenant)
+
+The H700 handhelds have 1 GB of RAM shared by the CPU and GPU; about 800 MB is free with the frontend stopped. At the
+start of The Covenant the game's own memory (the Xbox's physical memory) has 413 MB resident, the Mali driver's GPU
+memory is 271 MB (textures and render targets ~110 MB, buffers ~46 MB, the rest the driver's own: compiled shaders,
+tiler heap), and the free memory drops to ~56 MB. One run was killed by the out-of-memory killer.

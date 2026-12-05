@@ -614,7 +614,28 @@ patch('port/shaders/shader_pack.cpp',
        '    pack->module_code[module_index] = NULL;\n}\n'))
 
 patch('port/sdk/d3d/vulkan_device.cpp',
-      ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'),
+      ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'
+       '#if defined(__linux__)\n'
+       '// gles_backend.cpp (the H700 port): the XeSystem and XeVertexFetch blocks xe_bind bound for the next draw, which\n'
+       '// the GLES backend reads from these CPU copies rather than from the uncached upload ring\n'
+       'extern "C" const void *g_gles_block_ring[2], *g_gles_block_cpu[2];\n#endif\n'),
+      ('    const uint32_t *offsets = cached.offsets;\n'
+       '    const gpu_bind_group cset = g_xe_constant_set[g_vk ? gpu_fp_frame_index(g_vk) : gpu_frame_index(g_gpu)];\n',
+       '    const uint32_t *offsets = cached.offsets;\n'
+       '#if defined(__linux__)\n'
+       '    if (!g_vk) {\n'
+       '        // each block\'s source pairs with its ring address (a block the pipeline does not read: none); a memexport\n'
+       '        // draw\'s XeSystem is a local copy, read from the ring\n'
+       '        const uint8_t *ring = g_rings[gpu_frame_index(g_gpu)].mapped;\n'
+       '        g_gles_block_ring[0] = rows[k_xe_block_system].chunk_mask && !has_memexport\n'
+       '                                   ? ring + offsets[k_xe_block_system] : nullptr;\n'
+       '        g_gles_block_cpu[0] = sys;\n'
+       '        g_gles_block_ring[1] = rows[k_xe_block_vertex_fetch].chunk_mask ? ring + offsets[k_xe_block_vertex_fetch]\n'
+       '                                                                         : nullptr;\n'
+       '        g_gles_block_cpu[1] = vertex_fetch ? vertex_fetch : &zero_fetch;\n'
+       '    }\n'
+       '#endif\n'
+       '    const gpu_bind_group cset = g_xe_constant_set[g_vk ? gpu_fp_frame_index(g_vk) : gpu_frame_index(g_gpu)];\n'),
       ('    using t_i16 = int16_t __attribute__((vector_size(16)));\n    using t_i8 = char __attribute__((vector_size(16)));\n'
        '    uint64_t mask = 0;\n    for (unsigned i = 0; i < 64; i += 16) {\n',
        '#if defined(__aarch64__)\n'
@@ -1120,6 +1141,8 @@ patch('port/sdk/runtime/port_config.c',
        'HANDHELD_SETTING(int, port_config_render_tier, (int)handheld_value("HALO3_RENDER_TIER", 1, 1, 4, number_of))\n'
        'HANDHELD_SETTING(int, port_config_motion_blur, (int)handheld_value("HALO3_MOTION_BLUR", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(int, port_config_particles, (int)handheld_value("HALO3_PARTICLES", 1, 0, 1, handheld_flag_of))\n'
+       'HANDHELD_SETTING(int, port_config_optional_resources,\n'
+       '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
        '                 (float)handheld_value("HALO3_DETAIL_SCALE", 100, 10, 100, decimal_of) / 100.0f)\n'))
 patch('tu/blamlibxbox/main_render.cpp',
@@ -1157,6 +1180,18 @@ patch('tu/blamlibxbox/particle_system.cpp',
        'extern "C" int __cdecl port_config_particles(void); // HALO3_PARTICLES (patch_arm64.py, handheld detail)\n#endif\n'
        'extern "C" void particle_system_render(c_particle_system *system, long user_index, bool first_person, long pass)\n{\n'
        '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() == 0)\n        return;\n#endif\n'))
+# - HALO3_OPTIONAL_RESOURCES=0: the resource cache never loads optional resource data (the pageable part: mostly the
+#   finest mip levels of large bitmaps, which the GLES backend's texture cap drops anyway), as when the map's buffer
+#   is too small for it: guest memory for the 1 GB handhelds.
+patch('tu/blamlibxbox/cache_file_tag_resource_runtime.cpp',
+      ('#include "saved_games/game_state_xenon_externs.h"\n',
+       '#include "saved_games/game_state_xenon_externs.h"\n#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" int __cdecl port_config_optional_resources(void); // HALO3_OPTIONAL_RESOURCES (patch_arm64.py)\n'
+       '#endif\n'),
+      ('    if (manager->m_buffer.m_size >= gestalt->optional_resource_size)\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (manager->m_buffer.m_size >= gestalt->optional_resource_size && port_config_optional_resources() != 0)\n'
+       '#else\n    if (manager->m_buffer.m_size >= gestalt->optional_resource_size)\n#endif\n'))
 # Files earlier rounds changed that the port no longer needs: back to upstream.
 for rel in ('include/physics/havok_tag_unpack_64.h', 'port/sdk/xam/guide.h',
             # (handheld experiments measured and dropped: single pass, no normal target, selective albedo pass)

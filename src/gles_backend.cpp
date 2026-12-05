@@ -46,6 +46,13 @@
 #define SHADER_PACK_MODULE_FORMAT_GLSL 0x4c534c47u /* "GLSL": GLSL ES 3.2 text and metadata (version 5) */
 #endif
 
+// The frontend's CPU copies of the XeSystem [0] and XeVertexFetch [1] blocks it bound for the draw it records next
+// (vulkan_device.cpp xe_bind, patch_arm64.py): each block's ring address and its source. The backend reads them from
+// the source: the ring is upload memory, uncached for the CPU (each load a trip to DRAM on the H700).
+extern "C" {
+const void *g_gles_block_ring[2], *g_gles_block_cpu[2];
+}
+
 namespace {
 
 // ---- sizes ----
@@ -795,8 +802,14 @@ struct s_occlusion_stats {
 // infinities: 15-25% fewer Mali cycles in the hot shaders) or off (IEEE multiplies: NaN blocks in the picture)
 enum { k_zero_rule_exact, k_zero_rule_min, k_zero_rule_off, k_zero_rule_materials };
 // HALO3_GLES_ZERO_RULE=materials: the modules of HALO3_GLES_ZERO_OFF_LIST (tools/zero_rule_materials.py: one module
-// number per line), as bits
+// number per line), as bits; HALO3_GLES_HIGHP_MODULES likewise
 const uint32_t k_zero_off_bits = 8192;
+
+bool module_bit(const uint8_t *bits, const s_shader *shader)
+{
+    return shader != 0 && shader->module_index < k_zero_off_bits &&
+           (bits[shader->module_index >> 3] >> (shader->module_index & 7) & 1u) != 0;
+}
 
 struct s_gles {
     s_gpu_backend base;
@@ -886,8 +899,10 @@ struct s_gles {
     s_occlusion_stats *occlusion;      // HALO3_GLES_EXPERIMENT=occlusion
     uint32_t zero_rule;                // HALO3_GLES_ZERO_RULE (k_zero_rule_*)
     uint8_t zero_off_modules[k_zero_off_bits / 8]; // k_zero_rule_materials: the material modules
+    uint8_t highp_modules[k_zero_off_bits / 8];    // HALO3_GLES_HIGHP_MODULES: fragment modules mediump leaves alone
     bool vertex_spec;                  // HALO3_GLES_VERTEX_SPEC=1 (s_vspec)
     bool rename;                       // HALO3_GLES_RENAME=1 (s_rename)
+    bool bilinear;                     // HALO3_GLES_BILINEAR=1: no blending between mip levels (half the filter cost)
     uint32_t programs_linked, programs_loaded;
     char driver[256];                  // GL_RENDERER and GL_VERSION (program binary cache keys)
     char cache_dir[512];               // the program binary cache, empty: none
@@ -2126,7 +2141,8 @@ GLuint make_sampler(s_gles *g, const s_gpu_sampler_desc *desc, uint32_t shift)
 {
     GLuint s = 0;
     g_gl.glGenSamplers(1, &s);
-    const bool linear_min = desc->min_filter == k_gpu_filter_linear, linear_mip = desc->mipmap_mode == k_gpu_filter_linear;
+    const bool linear_min = desc->min_filter == k_gpu_filter_linear;
+    const bool linear_mip = desc->mipmap_mode == k_gpu_filter_linear && !g->bilinear;
     const GLint min = linear_min ? (linear_mip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
                                  : (linear_mip ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
     g_gl.glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, min);
@@ -2334,8 +2350,10 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
     // XE_NAN_GUARD (programs without the zero rule): main becomes a function, the new main writes its color outputs
     // with NaN as 0. Without the zero rule 0 * inf is NaN, and at mediump small values flush to 0 (a 1/x of one is
     // inf): on the Mali a fixed band of NaN pixels at the top and left reached the bloom chain and covered the screen
-    // edges with garbage.
-    const bool mediump = type == GL_FRAGMENT_SHADER && g->experiment == k_experiment_mediump;
+    // edges with garbage. HALO3_GLES_HIGHP_MODULES keeps listed fragment shaders highp (the Covenant's water
+    // overflowed mediump on the Mali: white surfaces).
+    const bool mediump = type == GL_FRAGMENT_SHADER && g->experiment == k_experiment_mediump &&
+                         !module_bit(g->highp_modules, shader);
     const bool guard = type == GL_FRAGMENT_SHADER && defines != 0 && strstr(defines, "XE_NAN_GUARD") != 0;
     const char *main_at = mediump || guard ? strstr(body, "\nvoid main()") : 0;
     char epilogue[512] = "";
@@ -2609,8 +2627,7 @@ s_text *program_defines(const s_gles *g, s_program *p)
         defines->add("#define XE_ALPHA_TEST 0\n");
     // materials: IEEE multiplies for programs whose fragment shader is a material template's (zero_off_modules), the
     // min form for the rest (post-processing, where a NaN spreads)
-    const bool material = p->fragment != 0 && p->fragment->module_index < k_zero_off_bits &&
-                          (g->zero_off_modules[p->fragment->module_index >> 3] >> (p->fragment->module_index & 7) & 1u);
+    const bool material = module_bit(g->zero_off_modules, p->fragment);
     if (g->zero_rule == k_zero_rule_off || (g->zero_rule == k_zero_rule_materials && material)) {
         defines->add("#define XE_ZERO_RULE_OFF 1\n");
         if (fragment != 0)
@@ -2620,7 +2637,7 @@ s_text *program_defines(const s_gles *g, s_program *p)
     // (the experiments that change programs get their own cache entries)
     if (g->experiment == k_experiment_flatfs)
         defines->add("#define XE_EXPERIMENT_FLATFS 1\n");
-    if (g->experiment == k_experiment_mediump)
+    if (g->experiment == k_experiment_mediump && !module_bit(g->highp_modules, p->fragment))
         defines->add("#define XE_EXPERIMENT_MEDIUMP 1\n");
     if (p->spec != 0)
         add_vertex_spec(defines, *p->spec);
@@ -3120,7 +3137,8 @@ gpu_pipeline_handle op_compute_pipeline_create_handle(s_gpu_backend *gpu, gpu_sh
     s_gles *g = self_of(gpu);
     if (module == GPU_NULL_HANDLE || !gl_enter(g))
         return GPU_NULL_HANDLE;
-    if (getenv("HALO3_GLES_NO_COMPUTE") != 0) {
+    const char *no_compute = getenv("HALO3_GLES_NO_COMPUTE");
+    if (no_compute != 0 && strcmp(no_compute, "0") != 0) {
         LOG_ONCE("HALO3_GLES_NO_COMPUTE: memexport compute shaders (GPU particles) are not compiled\n");
         return GPU_NULL_HANDLE;
     }
@@ -3888,6 +3906,13 @@ const uint8_t *block_data(const s_gles *g, uint32_t binding)
     return block.buffer->mapped + block.offset + (dynamic < g->dynamic_offset_count ? g->dynamic_offsets[dynamic] : 0u);
 }
 
+// The bytes to read of a block at `ring` (block_data's): the frontend's CPU copy when it named that block
+// (g_gles_block_ring), else the ring itself. slot: 0 XeSystem, 1 XeVertexFetch.
+const uint8_t *block_cpu(uint32_t slot, const uint8_t *ring)
+{
+    return ring != 0 && ring == g_gles_block_ring[slot] ? (const uint8_t *)g_gles_block_cpu[slot] : ring;
+}
+
 xe_vertex_element fetch_element(const uint8_t *fetch, uint32_t k)
 {
     xe_vertex_element element;
@@ -3916,7 +3941,7 @@ void bind_storage(s_gles *g, uint32_t binding, const s_buffer *buffer)
 void bind_buffers(s_gles *g, const s_program *program)
 {
     s_shadow &sh = g->shadow;
-    const uint8_t *fetch = program->buffer_count != 0 ? block_data(g, XE_BINDING_VERTEX_FETCH) : 0;
+    const uint8_t *fetch = program->buffer_count != 0 ? block_cpu(1, block_data(g, XE_BINDING_VERTEX_FETCH)) : 0;
     for (uint32_t i = 0; i < program->buffer_count && fetch != 0; i++) {
         const s_buffer_binding_element &b = program->buffers[i];
         const xe_vertex_element element = fetch_element(fetch, b.element);
@@ -3962,8 +3987,8 @@ void bind_buffers(s_gles *g, const s_program *program)
 void bind_attributes(s_gles *g, const s_program *program)
 {
     s_shadow &sh = g->shadow;
-    const uint8_t *fetch = program->attribute_count != 0 ? block_data(g, XE_BINDING_VERTEX_FETCH) : 0;
-    const uint8_t *system = program->attribute_count != 0 ? block_data(g, XE_BINDING_SYSTEM) : 0;
+    const uint8_t *fetch = program->attribute_count != 0 ? block_cpu(1, block_data(g, XE_BINDING_VERTEX_FETCH)) : 0;
+    const uint8_t *system = program->attribute_count != 0 ? block_cpu(0, block_data(g, XE_BINDING_SYSTEM)) : 0;
     int32_t vertex_offset = 0;
     if (system != 0)
         memcpy(&vertex_offset, system + offsetof(xe_system, vertex), sizeof(vertex_offset));
@@ -4100,7 +4125,7 @@ const s_program *specialized(s_gles *g, s_program *base)
         s_program *special = base->spec_program;
         if (special == 0 || fetch != base->spec_fetch || g->frame_serial != base->spec_frame) {
             static s_vspec spec;
-            make_vspec(fetch, mask, &spec);
+            make_vspec(block_cpu(1, fetch), mask, &spec);
             if (special == 0 || special->spec == 0 || special->spec->hash != spec.hash)
                 special = base->spec_program = program_for(g, base->vertex, base->geometry, base->fragment, 0,
                                                            base->variant, &spec);
@@ -5369,8 +5394,21 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
             fclose(f);
         }
     }
+    if (const char *highp = getenv("HALO3_GLES_HIGHP_MODULES")) // module numbers, any other character between them
+        for (const char *c = highp; *c != 0;) {
+            char *end = 0;
+            const unsigned long module = strtoul(c, &end, 10);
+            if (end == c) {
+                c++;
+                continue;
+            }
+            if (module < k_zero_off_bits)
+                g->highp_modules[module >> 3] |= (uint8_t)(1u << (module & 7));
+            c = end;
+        }
     g->vertex_spec = getenv("HALO3_GLES_VERTEX_SPEC") != 0 && strcmp(getenv("HALO3_GLES_VERTEX_SPEC"), "0") != 0;
     g->rename = getenv("HALO3_GLES_RENAME") != 0 && strcmp(getenv("HALO3_GLES_RENAME"), "0") != 0;
+    g->bilinear = getenv("HALO3_GLES_BILINEAR") != 0 && strcmp(getenv("HALO3_GLES_BILINEAR"), "0") != 0;
     if (g->experiment == k_experiment_occlusion && (g->occlusion = (s_occlusion_stats *)calloc(1, sizeof(s_occlusion_stats))) != 0)
         g_gl.glGenQueries((GLsizei)k_occlusion_queries, g->occlusion->queries);
     snprintf(g->driver, sizeof(g->driver), "%s %s", (const char *)g_gl.glGetString(GL_RENDERER),

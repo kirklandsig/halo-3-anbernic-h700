@@ -10,9 +10,9 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-05): in development, not playable yet.** The Sierra 117 jungle renders correctly on the handheld
-  at **10.5 fps** (95 ms per frame, worst frame 98 ms) at 480x270, up from 0.6 fps on the first day of tuning.
-  The goal is **30 fps including the lows**.
+- **Status (2026-12-05): in development, not playable yet.** On the handheld at 480x270: the Sierra 117 jungle at
+  **11.0 fps** (91 ms per frame), and the opening battle of The Covenant, the new and harder benchmark, at
+  **8.2 fps** (123 ms). That is up from 0.6 fps on the first day of tuning. The goal is **30 fps including the lows**.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -38,6 +38,11 @@ same way.
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
 
+**2026-12-05 (evening): 11 fps in the jungle; The Covenant is the new benchmark (8.2 fps).** A CPU profile found
+the renderer reading uncached GPU memory for every draw (fixed, -5%). Mali counters show the GPU busy 78% of the frame.
+The Covenant's open battle surfaced the next walls: memory (1 GB shared with the GPU) and white water from
+half-precision overflow. Both are being worked on.
+
 **2026-12-05: 0.6 → 10.5 fps in one day of GPU work.** Highlights:
 
 - The H700's GPU turned out to be a **single-core Mali-G31** (the driver reports one shader core), so every cycle
@@ -57,14 +62,18 @@ Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the 480x27
 | --- |
 | ![Halo 3 Sierra 117 jungle running natively on an Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 480x270](docs/screenshots/jungle-rg-cubexx-2026-12-05.png) |
 
+| The Covenant, opening battle, 8.2 fps (2026-12-05; the white patch is a water bug being fixed) |
+| --- |
+| ![Halo 3 The Covenant running natively on an Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 480x270](docs/screenshots/covenant-rg-cubexx-2026-12-05.png) |
+
 | A bug found on the way: NaN garbage at the screen edges | The same view after the fix |
 | --- | --- |
 | ![Halo 3 on the Mali-G31: NaN pixels at the screen edges spread by the bloom chain](docs/screenshots/bug-nan-band-2026-12-05.png) | ![Halo 3 on the Mali-G31 after the NaN guard fix](docs/screenshots/jungle-nan-guard-2026-12-05.png) |
 
 ## Performance
 
-Measured on the RG CubeXX in Sierra 117 (the jungle), at the same spot each time, with the firmware's frontend
-stopped and the CPU and GPU clocks pinned, as a game launcher does. Frame rates are averages over 10-frame windows
+Measured on the RG CubeXX at fixed spots in Sierra 117 (the jungle) and The Covenant (from 2026-12-05 evening), with
+the firmware's frontend stopped and the CPU and GPU clocks pinned, as a game launcher does. Frame rates are averages over 10-frame windows
 after warm-up. "Worst" is the slowest frame in the window.
 
 | Date | Change | fps | Frame time (worst) |
@@ -77,7 +86,9 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-05 | Resolve copies without a CPU stall | 6.4 | 157 ms (160) |
 | 2026-12-05 | Half-precision fragment math | 7.2 | 139 ms (145) |
 | 2026-12-05 | Xbox zero rule only in post-processing, NaN guard | 8.8 | 114 ms (118) |
-| 2026-12-05 | Distant detail fades earlier (detail 0.25) | **10.5** | **95 ms (98)** |
+| 2026-12-05 | Distant detail fades earlier (detail 0.25) | 10.5 | 95 ms (98) |
+| 2026-12-05 | No uncached reads of GPU memory per draw | **11.0** | **91 ms (93)** |
+| 2026-12-05 | The Covenant, opening battle (new benchmark) | **8.2** | **123 ms (126)** |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -114,8 +125,8 @@ More: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) and the [Mali-G31 notes](docs
 
 ## Roadmap
 
-1. Performance, the main work now: cheaper lighting and foliage shaders, fewer CPU stalls, the rest of the frame
-   budget (target 33 ms per frame, the lows included).
+1. Performance, the main work now: cheaper lighting and foliage shaders, less driver work per draw, memory headroom
+   for the heavier levels (target 33 ms per frame, the lows included).
 2. More of the game checked: other levels, menus, cutscenes, audio, controls on the handheld.
 3. A PortMaster-format zip and install guide (bring your own game files), as with the Halo CE port.
 4. Testing on the other H700 devices and firmware.
@@ -125,7 +136,8 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-The game runs natively on the RG CubeXX's H700 chip today, at about 10 fps in the jungle. It is not playable yet.
+The game runs natively on the RG CubeXX's H700 chip today, at about 11 fps in the jungle and 8 fps in The Covenant's
+opening battle. It is not playable yet.
 The goal is a steady 30 fps on all H700 devices.
 
 **Is this Xbox 360 emulation (Xenia)?**
