@@ -1,0 +1,10 @@
+title: Halo 3 on Anbernic H700 handhelds (RG CubeXX, RG35XX, RG40XX) - native ARM64 port
+description: >-
+  Halo 3 running natively on Allwinner H700 handhelds (Anbernic RG CubeXX, RG35XX, RG40XX, RG34XX, RG28XX):
+  an ARM64 port of the Halo 3 decompilation with an OpenGL ES 3.2 renderer for the Mali-G31, PortMaster package
+  planned. Devlog, frame rates and screenshots.
+theme: jekyll-theme-cayman
+exclude:
+  - src
+  - tools
+  - UPSTREAM_COMMIT
