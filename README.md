@@ -12,7 +12,7 @@ same way.
 
 - **Status (2026-12-05): in development, not playable yet.** On the handheld at 480x270: the Sierra 117 jungle at
   **11.0 fps** (91 ms per frame), and the opening battle of The Covenant, the new and harder benchmark, at
-  **8.2 fps** (123 ms). That is up from 0.6 fps on the first day of tuning. The goal is **30 fps including the lows**.
+  **8.9 fps** (112 ms). That is up from 0.6 fps on the first day of tuning. The goal is **30 fps including the lows**.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -38,6 +38,9 @@ same way.
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
 
+**2026-12-05 (night): The Covenant at 112 ms with a clean picture.** Its white boxes were half-precision overflow
+in the bloom chain (fixed: half precision only in material shaders); half draw distance in this open map: -10%.
+
 **2026-12-05 (evening): 11 fps in the jungle; The Covenant is the new benchmark (8.2 fps).** A CPU profile found
 the renderer reading uncached GPU memory for every draw (fixed, -5%). Mali counters show the GPU busy 78% of the frame.
 The Covenant's open battle surfaced the next walls: memory (1 GB shared with the GPU) and white water from
@@ -62,9 +65,9 @@ Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the 480x27
 | --- |
 | ![Halo 3 Sierra 117 jungle running natively on an Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 480x270](docs/screenshots/jungle-rg-cubexx-2026-12-05.png) |
 
-| The Covenant, opening battle, 8.2 fps (2026-12-05; the white patch is a water bug being fixed) |
+| The Covenant, opening battle, 8.9 fps (2026-12-05) |
 | --- |
-| ![Halo 3 The Covenant running natively on an Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 480x270](docs/screenshots/covenant-rg-cubexx-2026-12-05.png) |
+| ![Halo 3 The Covenant running natively on an Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 480x270](docs/screenshots/covenant-fixed-2026-12-05.png) |
 
 | A bug found on the way: NaN garbage at the screen edges | The same view after the fix |
 | --- | --- |
@@ -88,7 +91,8 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-05 | Xbox zero rule only in post-processing, NaN guard | 8.8 | 114 ms (118) |
 | 2026-12-05 | Distant detail fades earlier (detail 0.25) | 10.5 | 95 ms (98) |
 | 2026-12-05 | No uncached reads of GPU memory per draw | **11.0** | **91 ms (93)** |
-| 2026-12-05 | The Covenant, opening battle (new benchmark) | **8.2** | **123 ms (126)** |
+| 2026-12-05 | The Covenant, opening battle (new benchmark) | 8.2 | 123 ms (126) |
+| 2026-12-05 | The Covenant: half draw distance, bloom overflow fixed | **8.9** | **112 ms (116)** |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -136,7 +140,7 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-The game runs natively on the RG CubeXX's H700 chip today, at about 11 fps in the jungle and 8 fps in The Covenant's
+The game runs natively on the RG CubeXX's H700 chip today, at about 11 fps in the jungle and 9 fps in The Covenant's
 opening battle. It is not playable yet.
 The goal is a steady 30 fps on all H700 devices.
 

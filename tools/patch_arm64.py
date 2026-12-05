@@ -614,11 +614,7 @@ patch('port/shaders/shader_pack.cpp',
        '    pack->module_code[module_index] = NULL;\n}\n'))
 
 patch('port/sdk/d3d/vulkan_device.cpp',
-      ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'
-       '#if defined(__linux__)\n'
-       '// gles_backend.cpp (the H700 port): the XeSystem and XeVertexFetch blocks xe_bind bound for the next draw, which\n'
-       '// the GLES backend reads from these CPU copies rather than from the uncached upload ring\n'
-       'extern "C" const void *g_gles_block_ring[2], *g_gles_block_cpu[2];\n#endif\n'),
+      ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'),
       ('    const uint32_t *offsets = cached.offsets;\n'
        '    const gpu_bind_group cset = g_xe_constant_set[g_vk ? gpu_fp_frame_index(g_vk) : gpu_frame_index(g_gpu)];\n',
        '    const uint32_t *offsets = cached.offsets;\n'
@@ -990,7 +986,10 @@ patch('port/sdk/d3d/gpu_backend.h',
       ('    k_gpu_renderer_d3d12 = 2,\n};\n', '    k_gpu_renderer_d3d12 = 2,\n    k_gpu_renderer_gles = 3,\n};\n'),
       ('gpu_result d3d12_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);\n',
        'gpu_result d3d12_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);\n'
-       'gpu_result gles_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);\n'))
+       'gpu_result gles_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);\n'
+       '/* gles_backend.cpp: the XeSystem [0] and XeVertexFetch [1] blocks the Xenos frontend\'s xe_bind bound for the\n'
+       '   next draw, each its ring address and its CPU source; the GLES backend reads the source (the ring is uncached) */\n'
+       'extern const void *g_gles_block_ring[2], *g_gles_block_cpu[2];\n'))
 
 patch('port/sdk/d3d/gpu_backend.cpp',
       ('    { k_gpu_backend_d3d12, "d3d12", "pipeline_cache_d3d12.bin", "HALO3_SHADER_PACK_DXIL", 0 },\n#endif\n',

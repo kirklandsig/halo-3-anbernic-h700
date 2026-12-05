@@ -40,6 +40,7 @@ Results (2026-12-05 evening build):
 | --- | --- | --- | --- |
 | Sierra 117 jungle | 90.6 ms | 11.0 | 92.9 / 96.2 ms |
 | The Covenant, opening battle | 122.5 ms | 8.2 | 126.2 / 132.9 ms |
+| The Covenant, half draw distance, textures 128 (night) | 112.2 ms | 8.9 | 115.7 / 120.2 ms |
 
 ## Where a frame goes
 

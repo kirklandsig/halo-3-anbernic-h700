@@ -6,9 +6,50 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-05 (night): The Covenant's white boxes fixed, 112 ms
+
+| Before: white and black boxes | After |
+| --- | --- |
+| ![Halo 3 The Covenant on the Mali-G31 with a white box from half-precision overflow in the bloom chain](screenshots/bug-bloom-boxes-2026-12-05.png) | ![Halo 3 The Covenant on the Anbernic RG CubeXX after the fix: the rifle and the lake render correctly](screenshots/covenant-fixed-2026-12-05.png) |
+
+**The bug.** Large white (sometimes black) rectangles covered part of the screen in The Covenant, often exactly
+where the first-person rifle should be. It took a process of elimination on the PC (Mesa's software renderer, which
+reproduced it) to pin down:
+
+- not the water shaders, vertex specialisation, the exposure readback or the IEEE maths in material shaders;
+- **half-precision maths in post-processing.** The bloom and exposure chain carries HDR values above 65504, the
+  largest half-precision number. They overflowed to infinity or NaN in the small bloom textures (120x68, 30x17,
+  8x4), and upsampling smeared each bad texel into a screen-sized box. The boxes' edges fall exactly on the 8x4
+  texture's cells.
+
+**The fix:** half precision only for the material shaders (where the speed-up came from), full precision for
+post-processing. Same frame time, clean picture.
+
+**Faster:** half the object and decorator draw distance in this open map: **112 ms (8.9 fps)**, from ~124 ms. Window
+worst frames: 116 ms median, 120 ms at the 95th percentile. With textures capped at 128 texels, about 100 MB stays
+free.
+
+**Where The Covenant's frame goes** (GPU pass profiler):
+
+| Part | Share |
+| --- | --- |
+| Lighting pass | 43% |
+| Albedo pass | 27% |
+| Transparent objects | 9% |
+| 18 resolve copies | 5% |
+| Final composite and HUD | 5% |
+| Gamma and format conversions | 3% |
+| Bloom chain | 3% |
+
+The GPU's single shader core spends about a third of its cycles on vertices and the rest on pixels. Both are
+dominated by Halo 3 drawing every opaque object twice: once for its colours and normals, once for lighting. That
+double pass also doubles the CPU's draw calls. It is the next target.
+
+---
+
 ## 2026-12-05 (evening): 11 fps in the jungle, and a harder benchmark: The Covenant
 
-![Halo 3 The Covenant on the Anbernic RG CubeXX at 8.2 fps, 480x270. The white patch on the left is the lake, a half-precision bug being fixed](screenshots/covenant-rg-cubexx-2026-12-05.png)
+![Halo 3 The Covenant on the Anbernic RG CubeXX at 8.2 fps, 480x270. The white patch on the left is a half-precision bug, fixed later that night](screenshots/covenant-rg-cubexx-2026-12-05.png)
 
 **Numbers** (median frame time over the 10-frame windows after frame 1000; "window worst" is each window's slowest
 frame, given as the median and 95th percentile over the run):
@@ -46,7 +87,8 @@ frame than the jungle. From now on numbers are reported for both.
   not loading the game's optional high-resolution resource data (which the texture cap discards anyway).
 - **White water.** On the Mali the lake renders white in places. The same frames on a PC (Mesa, full precision) are
   correct. Half-precision math overflows in the water shaders, and anything above 65504 becomes infinity, which shows
-  as white. The fix being tested: keep the water shaders at full precision and everything else at half.
+  as white. The fix being tested: keep the water shaders at full precision and everything else at half. *(Correction, same night: it was not the water. It was half-precision overflow in the bloom chain; see the
+  entry above.)*
 - **A measurement trap:** the first run in a new level compiles its shaders on the handheld (336 programs, 7 minutes
   here). While it does, draws whose shaders are not ready are skipped, so that run looks faster than the game really
   is. Numbers here come from runs with every shader present.
