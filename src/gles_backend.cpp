@@ -1,0 +1,5431 @@
+// port/sdk/d3d/gles_backend.cpp (H700 port): the OpenGL ES 3.2 backend of the GPU seam (gpu_backend.h), for the
+// Mali-G31 of the Allwinner H700 (libmali r20p0 has no Vulkan) and, for testing, Mesa. Host C++ (halo3_gpu), Linux.
+// Design: the H700 port's documentation/gles-renderer.md.
+//
+// What it maps the seam onto:
+//   - contexts: one EGL context per thread that calls in, all in one share group. Buffers, textures, samplers and
+//     programs are shared; framebuffers, vertex arrays and queries are not, so they belong to the recording thread's
+//     context (the thread that begins frames). Work another thread submits (uploads) ends with glFinish, so the
+//     recording thread sees it;
+//   - buffers: immutable storage (EXT_buffer_storage); upload and readback memory persistently mapped and coherent;
+//   - images: immutable textures in D3D's orientation (row 0 is the top: the translated vertex shaders flip y, so the
+//     backend renders upside down in GL's terms and every texture keeps the guest's row order). Formats the Mali lacks
+//     are converted on upload: BC decoded (RGBA8, R8, RG8), BGRA byte order swapped, 16-bit normalized to half floats
+//     without EXT_texture_norm16. A view is a texture and a component swizzle, set on the texture when it is bound;
+//   - bind groups: CPU tables, read when a draw is recorded (uniform buffer ranges, views, samplers);
+//   - pipelines: a linked program (one per vertex / pixel module pair) and fixed-function state, applied at the draw
+//     against a shadow of the GL state;
+//   - frames: a fence per frame slot; resources retired until the frame that last used them is done;
+//   - presentation: an EGL window surface (X11 on the PC, fbdev on the handheld) blitted to with a vertical flip.
+// Diagnostics: HALO3_GLES_DEBUG=1 logs KHR_debug errors (synchronous output); HALO3_GLES_SPIRV=1 accepts a SPIR-V
+// pack and draws nothing (the backend's plumbing alone, before the GLSL pack).
+#if defined(__linux__)
+
+#include "gpu_backend.h"
+#include "gpu_crt.h"
+#include "gles_gl.h"
+#include "gles_bcn.h"
+#include "gles_etc.h"
+#include "../../shaders/shader_pack.h"
+#include "../../shaders/xenos_spirv_abi.h"
+#include "../runtime/port_runtime.h"
+
+#include <errno.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <sys/stat.h>
+#include <sched.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef SHADER_PACK_MODULE_FORMAT_GLSL
+#define SHADER_PACK_MODULE_FORMAT_GLSL 0x4c534c47u /* "GLSL": GLSL ES 3.2 text and metadata (version 5) */
+#endif
+
+namespace {
+
+// ---- sizes ----
+
+const uint32_t k_group_images = XE_BINDING_SAMPLER;               // bindings 0-127 of bind group 1
+const uint32_t k_group_samplers = 6u * XE_SAMPLER_VARIANT_STRIDE; // bindings 128-319
+const uint32_t k_group_buffers = 8;                               // bind group 0: the six blocks (and room)
+const uint32_t k_units = 32;                                      // texture units a program may use
+const uint32_t k_attributes = 16;                                 // vertex attributes a program may use
+const uint32_t k_fbo_cache = 64;
+const uint32_t k_occlusion_records = 1024;                        // per frame slot
+const uintptr_t k_layout_constants = 1, k_layout_textures = 2, k_pipeline_layout_xenos = 1;
+
+// ---- log ----
+
+void log_text(const char *format, ...)
+{
+    char line[1024];
+    memcpy(line, "gles: ", 6);
+    va_list arguments;
+    va_start(arguments, format);
+    vsnprintf(line + 6, sizeof(line) - 6, format, arguments);
+    va_end(arguments);
+    port_write_error(line);
+}
+
+#define LOG_ONCE(...)                                                                                                  \
+    do {                                                                                                               \
+        static bool reported_;                                                                                         \
+        if (!reported_) {                                                                                              \
+            reported_ = true;                                                                                          \
+            log_text(__VA_ARGS__);                                                                                     \
+        }                                                                                                              \
+    } while (0)
+
+// ---- formats ----
+
+enum e_conversion : uint8_t {
+    k_convert_none = 0,
+    k_convert_swap_rb8,   // B8G8R8A8 bytes into R8G8B8A8
+    k_convert_a1r5g5b5,   // A1R5G5B5 into GL's R5G5B5A1
+    k_convert_bc1,        // BC1..BC5 decoded (gles_bcn.h kinds 1-5)
+    k_convert_bc2,
+    k_convert_bc3,
+    k_convert_bc4,
+    k_convert_bc5,
+    k_convert_bc5_signed, // BC5 SNORM into RG8_SNORM
+    k_convert_bc1_565,    // opaque BC1 into RGB565
+    k_convert_etc,        // BC decoded (s_gl_format::bc_kind) and encoded again as ETC2 / EAC (gles_etc.h)
+    k_convert_norm16,     // 16-bit unorm components into half floats (no EXT_texture_norm16)
+    k_convert_snorm16,
+    k_convert_zero,       // a format GL has nothing for: zeros
+};
+
+enum e_class : uint8_t {
+    k_class_float = 0,    // float or normalized
+    k_class_uint,
+    k_class_sint,
+    k_class_depth,        // depth / stencil
+};
+
+struct s_gl_format {
+    GLenum internal, format, type;
+    uint8_t conversion;   // e_conversion
+    uint8_t cls;          // e_class
+    uint8_t swap_rb;      // sampled with red and blue exchanged (packed 16-bit formats kept in GL's bit order)
+    uint8_t bytes;        // bytes per texel GL receives
+    uint8_t components;   // the 16-bit normalized conversions' component count
+    uint8_t block_bytes;  // a compressed GL format's bytes per 4x4 block (ETC2 / EAC), else 0
+    uint8_t bc_kind;      // k_convert_etc: the gles_bcn.h kind of the source blocks
+};
+
+s_gl_format make_format(GLenum internal, GLenum format, GLenum type, uint8_t bytes, uint8_t cls = k_class_float,
+                        uint8_t conversion = k_convert_none, uint8_t swap_rb = 0, uint8_t components = 0)
+{
+    s_gl_format f = { internal, format, type, conversion, cls, swap_rb, bytes, components, 0, 0 };
+    return f;
+}
+
+// A BC format kept compressed on the Mali: transcoded to `internal` (ETC2 / EAC) of `block_bytes` per block.
+s_gl_format etc_format(GLenum internal, uint8_t block_bytes, uint8_t bc_kind)
+{
+    s_gl_format f = make_format(internal, 0, 0, 0, k_class_float, k_convert_etc);
+    f.block_bytes = block_bytes;
+    f.bc_kind = bc_kind;
+    return f;
+}
+
+s_gl_format gl_format(uint32_t format, bool norm16, bool etc2 = false)
+{
+    if (etc2) {
+        switch (format) {
+        case k_gpu_format_bc2_unorm: return etc_format(GL_COMPRESSED_RGBA8_ETC2_EAC, 16, 2);
+        case k_gpu_format_bc2_srgb: return etc_format(GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC, 16, 2);
+        case k_gpu_format_bc3_unorm: return etc_format(GL_COMPRESSED_RGBA8_ETC2_EAC, 16, 3);
+        case k_gpu_format_bc3_srgb: return etc_format(GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC, 16, 3);
+        case k_gpu_format_bc4_unorm: return etc_format(GL_COMPRESSED_R11_EAC, 8, 4);
+        case k_gpu_format_bc5_unorm: return etc_format(GL_COMPRESSED_RG11_EAC, 16, 5);
+        default: break;
+        }
+    }
+    switch (format) {
+    case k_gpu_format_r8g8b8a8_unorm: return make_format(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
+    case k_gpu_format_r8g8b8a8_snorm: return make_format(GL_RGBA8_SNORM, GL_RGBA, GL_BYTE, 4);
+    case k_gpu_format_r8g8b8a8_uscaled:
+    case k_gpu_format_r8g8b8a8_uint: return make_format(GL_RGBA8UI, GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, 4, k_class_uint);
+    case k_gpu_format_r8g8b8a8_sscaled:
+    case k_gpu_format_r8g8b8a8_sint: return make_format(GL_RGBA8I, GL_RGBA_INTEGER, GL_BYTE, 4, k_class_sint);
+    case k_gpu_format_r8g8b8a8_srgb: return make_format(GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4);
+    case k_gpu_format_b8g8r8a8_unorm:
+        return make_format(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_swap_rb8);
+    case k_gpu_format_b8g8r8a8_snorm:
+        return make_format(GL_RGBA8_SNORM, GL_RGBA, GL_BYTE, 4, k_class_float, k_convert_swap_rb8);
+    case k_gpu_format_b8g8r8a8_uscaled:
+    case k_gpu_format_b8g8r8a8_uint:
+        return make_format(GL_RGBA8UI, GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, 4, k_class_uint, k_convert_swap_rb8);
+    case k_gpu_format_b8g8r8a8_sscaled:
+    case k_gpu_format_b8g8r8a8_sint:
+        return make_format(GL_RGBA8I, GL_RGBA_INTEGER, GL_BYTE, 4, k_class_sint, k_convert_swap_rb8);
+    case k_gpu_format_b8g8r8a8_srgb:
+        return make_format(GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_swap_rb8);
+    case k_gpu_format_a2b10g10r10_unorm: return make_format(GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4);
+    case k_gpu_format_a2b10g10r10_uscaled:
+    case k_gpu_format_a2b10g10r10_uint:
+        return make_format(GL_RGB10_A2UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT_2_10_10_10_REV, 4, k_class_uint);
+    case k_gpu_format_a2b10g10r10_snorm:
+    case k_gpu_format_a2b10g10r10_sscaled:
+    case k_gpu_format_a2b10g10r10_sint:
+        return make_format(GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4, k_class_float, k_convert_zero);
+    case k_gpu_format_r16g16_unorm:
+        return norm16 ? make_format(GL_RG16_EXT, GL_RG, GL_UNSIGNED_SHORT, 4)
+                      : make_format(GL_RG16F, GL_RG, GL_HALF_FLOAT, 4, k_class_float, k_convert_norm16, 0, 2);
+    case k_gpu_format_r16g16_snorm:
+        return norm16 ? make_format(GL_RG16_SNORM_EXT, GL_RG, GL_SHORT, 4)
+                      : make_format(GL_RG16F, GL_RG, GL_HALF_FLOAT, 4, k_class_float, k_convert_snorm16, 0, 2);
+    case k_gpu_format_r16g16_uscaled:
+    case k_gpu_format_r16g16_uint: return make_format(GL_RG16UI, GL_RG_INTEGER, GL_UNSIGNED_SHORT, 4, k_class_uint);
+    case k_gpu_format_r16g16_sscaled:
+    case k_gpu_format_r16g16_sint: return make_format(GL_RG16I, GL_RG_INTEGER, GL_SHORT, 4, k_class_sint);
+    case k_gpu_format_r16g16_sfloat: return make_format(GL_RG16F, GL_RG, GL_HALF_FLOAT, 4);
+    case k_gpu_format_r16g16b16a16_unorm:
+        return norm16 ? make_format(GL_RGBA16_EXT, GL_RGBA, GL_UNSIGNED_SHORT, 8)
+                      : make_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8, k_class_float, k_convert_norm16, 0, 4);
+    case k_gpu_format_r16g16b16a16_snorm:
+        return norm16 ? make_format(GL_RGBA16_SNORM_EXT, GL_RGBA, GL_SHORT, 8)
+                      : make_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8, k_class_float, k_convert_snorm16, 0, 4);
+    case k_gpu_format_r16g16b16a16_uscaled:
+    case k_gpu_format_r16g16b16a16_uint:
+        return make_format(GL_RGBA16UI, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, 8, k_class_uint);
+    case k_gpu_format_r16g16b16a16_sscaled:
+    case k_gpu_format_r16g16b16a16_sint: return make_format(GL_RGBA16I, GL_RGBA_INTEGER, GL_SHORT, 8, k_class_sint);
+    case k_gpu_format_r16g16b16a16_sfloat: return make_format(GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8);
+    case k_gpu_format_r32_uint: return make_format(GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, 4, k_class_uint);
+    case k_gpu_format_r32_sint: return make_format(GL_R32I, GL_RED_INTEGER, GL_INT, 4, k_class_sint);
+    case k_gpu_format_r32_sfloat: return make_format(GL_R32F, GL_RED, GL_FLOAT, 4);
+    case k_gpu_format_r32g32_uint: return make_format(GL_RG32UI, GL_RG_INTEGER, GL_UNSIGNED_INT, 8, k_class_uint);
+    case k_gpu_format_r32g32_sint: return make_format(GL_RG32I, GL_RG_INTEGER, GL_INT, 8, k_class_sint);
+    case k_gpu_format_r32g32_sfloat: return make_format(GL_RG32F, GL_RG, GL_FLOAT, 8);
+    case k_gpu_format_r32g32b32_uint: return make_format(GL_RGB32UI, GL_RGB_INTEGER, GL_UNSIGNED_INT, 12, k_class_uint);
+    case k_gpu_format_r32g32b32_sint: return make_format(GL_RGB32I, GL_RGB_INTEGER, GL_INT, 12, k_class_sint);
+    case k_gpu_format_r32g32b32_sfloat: return make_format(GL_RGB32F, GL_RGB, GL_FLOAT, 12);
+    case k_gpu_format_r32g32b32a32_uint:
+        return make_format(GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT, 16, k_class_uint);
+    case k_gpu_format_r32g32b32a32_sint: return make_format(GL_RGBA32I, GL_RGBA_INTEGER, GL_INT, 16, k_class_sint);
+    case k_gpu_format_r32g32b32a32_sfloat: return make_format(GL_RGBA32F, GL_RGBA, GL_FLOAT, 16);
+    case k_gpu_format_r8_unorm: return make_format(GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1);
+    case k_gpu_format_r8_snorm: return make_format(GL_R8_SNORM, GL_RED, GL_BYTE, 1);
+    case k_gpu_format_r8g8_unorm: return make_format(GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2);
+    case k_gpu_format_r8g8_snorm: return make_format(GL_RG8_SNORM, GL_RG, GL_BYTE, 2);
+    case k_gpu_format_r16_unorm:
+        return norm16 ? make_format(GL_R16_EXT, GL_RED, GL_UNSIGNED_SHORT, 2)
+                      : make_format(GL_R16F, GL_RED, GL_HALF_FLOAT, 2, k_class_float, k_convert_norm16, 0, 1);
+    case k_gpu_format_r16_snorm:
+        return norm16 ? make_format(GL_R16_SNORM_EXT, GL_RED, GL_SHORT, 2)
+                      : make_format(GL_R16F, GL_RED, GL_HALF_FLOAT, 2, k_class_float, k_convert_snorm16, 0, 1);
+    case k_gpu_format_r16_sfloat: return make_format(GL_R16F, GL_RED, GL_HALF_FLOAT, 2);
+    case k_gpu_format_b4g4r4a4_unorm_pack16:
+        return make_format(GL_RGBA4, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, 2, k_class_float, k_convert_none, 1);
+    case k_gpu_format_b5g6r5_unorm_pack16:
+        return make_format(GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2, k_class_float, k_convert_none, 1);
+    case k_gpu_format_a1r5g5b5_unorm_pack16:
+        return make_format(GL_RGB5_A1, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, 2, k_class_float, k_convert_a1r5g5b5);
+    case k_gpu_format_bc1_rgba_unorm:
+        return make_format(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc1);
+    case k_gpu_format_bc1_rgba_srgb:
+        return make_format(GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc1);
+    case k_gpu_format_bc2_unorm: return make_format(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc2);
+    case k_gpu_format_bc2_srgb:
+        return make_format(GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc2);
+    case k_gpu_format_bc3_unorm: return make_format(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc3);
+    case k_gpu_format_bc3_srgb:
+        return make_format(GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, 4, k_class_float, k_convert_bc3);
+    case k_gpu_format_bc4_unorm: return make_format(GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1, k_class_float, k_convert_bc4);
+    case k_gpu_format_bc5_unorm: return make_format(GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2, k_class_float, k_convert_bc5);
+    case k_gpu_format_bc5_snorm:
+        return make_format(GL_RG8_SNORM, GL_RG, GL_BYTE, 2, k_class_float, k_convert_bc5_signed);
+    case k_gpu_format_d24_unorm_s8_uint:
+        return make_format(GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, 4, k_class_depth);
+    case k_gpu_format_d32_sfloat_s8_uint:
+        return make_format(GL_DEPTH32F_STENCIL8, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, 8, k_class_depth);
+    default: return make_format(0, 0, 0, 0);
+    }
+}
+
+bool is_bc(uint8_t conversion) { return conversion >= k_convert_bc1 && conversion <= k_convert_etc; }
+
+// A signed RGTC channel block (BC4 / BC5 SNORM) into channel ch (of `stride` bytes per texel) of px.
+void bc_channel_signed(const uint8_t *b, uint8_t *px, uint32_t stride, uint32_t ch)
+{
+    const int a0 = (int8_t)b[0] < -127 ? -127 : (int8_t)b[0], a1 = (int8_t)b[1] < -127 ? -127 : (int8_t)b[1];
+    int v[8] = { a0, a1 };
+    if (a0 > a1) {
+        for (int i = 1; i < 7; i++)
+            v[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+    } else {
+        for (int i = 1; i < 5; i++)
+            v[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+        v[6] = -127;
+        v[7] = 127;
+    }
+    uint64_t index = 0;
+    for (int i = 0; i < 6; i++)
+        index |= (uint64_t)b[2 + i] << (8 * i);
+    for (uint32_t i = 0; i < 16; i++)
+        px[i * stride + ch] = (uint8_t)(int8_t)v[(index >> (3 * i)) & 7];
+}
+
+// IEEE half from float, rounded to nearest (the 16-bit normalized conversions: values in [-1, 1]).
+uint16_t half_from_float(float value)
+{
+    union { float f; uint32_t u; } in;
+    in.f = value;
+    const uint32_t sign = (in.u >> 16) & 0x8000u;
+    const int32_t exponent = (int32_t)((in.u >> 23) & 0xff) - 127 + 15;
+    uint32_t mantissa = in.u & 0x7fffffu;
+    if (exponent <= 0) {
+        if (exponent < -10)
+            return (uint16_t)sign;
+        mantissa |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - exponent);
+        return (uint16_t)(sign | ((mantissa + (1u << (shift - 1))) >> shift));
+    }
+    if (exponent >= 31)
+        return (uint16_t)(sign | 0x7c00u);
+    const uint32_t rounded = ((uint32_t)exponent << 10 | mantissa >> 13) + ((mantissa >> 12) & 1u);
+    return (uint16_t)(sign | rounded);
+}
+
+// The bytes of a w x h slice in f (blocks for the compressed formats, else tightly packed texels).
+size_t converted_size(const s_gl_format &f, uint32_t w, uint32_t h)
+{
+    return f.block_bytes != 0 ? (size_t)((w + 3u) / 4u) * ((h + 3u) / 4u) * f.block_bytes : (size_t)w * h * f.bytes;
+}
+
+// This thread's conversion buffer: kept between uploads up to k_scratch_kept bytes (a larger one is freed once used,
+// scratch_done), as most textures are small and each malloc above the mmap threshold maps and zeroes fresh pages.
+const size_t k_scratch_kept = 1u << 20;
+__thread uint8_t *t_scratch;
+__thread size_t t_scratch_size;
+
+uint8_t *scratch(size_t bytes)
+{
+    if (bytes > t_scratch_size) {
+        free(t_scratch);
+        t_scratch = (uint8_t *)malloc(bytes);
+        t_scratch_size = t_scratch != 0 ? bytes : 0u;
+    }
+    return t_scratch;
+}
+
+void scratch_done()
+{
+    if (t_scratch_size > k_scratch_kept) {
+        free(t_scratch);
+        t_scratch = 0;
+        t_scratch_size = 0;
+    }
+}
+
+// One w x h slice of `source` (rows row_pitch apart; BC: rows of blocks) into tightly packed texels of f.bytes.
+void convert_slice(const s_gl_format &f, uint32_t source_bytes, const uint8_t *source, uint32_t row_pitch, uint32_t w,
+                   uint32_t h, uint8_t *out)
+{
+    if (f.conversion == k_convert_etc) {
+        // each row of BC blocks decoded whole (4 texel rows), its 4x4 blocks encoded again
+        const uint32_t columns = (w + 3u) / 4u;
+        uint8_t *strip = (uint8_t *)malloc((size_t)columns * 64u);
+        if (strip == 0)
+            return;
+        for (uint32_t by = 0; by * 4u < h; by++) {
+            bc_decode(f.bc_kind, 0, source + (size_t)by * row_pitch, columns * 4u, 4, strip);
+            for (uint32_t bx = 0; bx < columns; bx++) {
+                uint8_t px[16][4];
+                for (uint32_t y = 0; y < 4; y++)
+                    memcpy(px[4 * y], strip + ((size_t)y * columns * 4u + bx * 4u) * 4u, 16);
+                uint8_t *o = out + ((size_t)by * columns + bx) * f.block_bytes;
+                int values[16];
+                switch (f.internal) {
+                case GL_COMPRESSED_RGB8_ETC2:
+                case GL_COMPRESSED_SRGB8_ETC2:
+                    etc::encode_etc1(px, o);
+                    break;
+                case GL_COMPRESSED_R11_EAC:
+                case GL_COMPRESSED_RG11_EAC:
+                    for (uint32_t c = 0; c < (f.internal == GL_COMPRESSED_RG11_EAC ? 2u : 1u); c++) {
+                        for (uint32_t i = 0; i < 16; i++)
+                            values[i] = (px[i][c] * 2047 + 127) / 255;
+                        etc::encode_eac(values, true, o + 8u * c);
+                    }
+                    break;
+                default: // RGBA8: the EAC alpha block, then the color block
+                    for (uint32_t i = 0; i < 16; i++)
+                        values[i] = px[i][3];
+                    etc::encode_eac(values, false, o);
+                    etc::encode_etc1(px, o + 8);
+                    break;
+                }
+            }
+        }
+        free(strip);
+        return;
+    }
+    const size_t out_row = (size_t)w * f.bytes;
+    if (is_bc(f.conversion)) {
+        const int kind = f.conversion == k_convert_bc1_565 ? 1 : f.conversion - k_convert_bc1 + 1;
+        uint8_t *strip = (uint8_t *)malloc((size_t)(w + 3u) * 16u);
+        if (strip == 0)
+            return;
+        for (uint32_t by = 0; by * 4u < h; by++) {
+            const uint32_t rows = h - by * 4u < 4u ? h - by * 4u : 4u;
+            const uint8_t *blocks = source + (size_t)by * row_pitch;
+            if (f.conversion == k_convert_bc5_signed) {
+                // RG8_SNORM texels straight from the blocks (gles_bcn.h decodes unsigned blocks only)
+                for (uint32_t bx = 0; bx * 4u < w; bx++) {
+                    uint8_t px[16 * 4];
+                    bc_channel_signed(blocks + 16u * bx, px, 4, 0);
+                    bc_channel_signed(blocks + 16u * bx + 8u, px, 4, 1);
+                    for (uint32_t i = 0; i < 16; i++) {
+                        const uint32_t x = bx * 4u + (i & 3u), y = i >> 2;
+                        if (x < w && y < rows)
+                            memcpy(strip + ((size_t)y * w + x) * 4u, px + 4u * i, 4);
+                    }
+                }
+            } else {
+                bc_decode(kind, 0, blocks, w, rows, strip);
+            }
+            for (uint32_t y = 0; y < rows; y++) {
+                const uint8_t *t = strip + (size_t)y * w * 4u;
+                uint8_t *o = out + (size_t)(by * 4u + y) * out_row;
+                if (f.conversion == k_convert_bc1_565) {
+                    for (uint32_t x = 0; x < w; x++) {
+                        const uint8_t *c = t + (size_t)x * 4u;
+                        const uint16_t v = (uint16_t)((c[0] >> 3) << 11 | (c[1] >> 2) << 5 | c[2] >> 3);
+                        memcpy(o + 2u * x, &v, 2);
+                    }
+                } else if (f.bytes == 4)
+                    memcpy(o, t, out_row);
+                else
+                    for (uint32_t x = 0; x < w; x++)
+                        memcpy(o + (size_t)x * f.bytes, t + (size_t)x * 4u, f.bytes);
+            }
+        }
+        free(strip);
+        return;
+    }
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *s = source + (size_t)y * row_pitch;
+        uint8_t *o = out + (size_t)y * out_row;
+        switch (f.conversion) {
+        case k_convert_swap_rb8:
+            for (uint32_t x = 0; x < w; x++) {
+                o[4 * x + 0] = s[4 * x + 2];
+                o[4 * x + 1] = s[4 * x + 1];
+                o[4 * x + 2] = s[4 * x + 0];
+                o[4 * x + 3] = s[4 * x + 3];
+            }
+            break;
+        case k_convert_a1r5g5b5:
+            for (uint32_t x = 0; x < w; x++) {
+                uint16_t v;
+                memcpy(&v, s + 2 * x, 2);
+                v = (uint16_t)(v << 1 | v >> 15);
+                memcpy(o + 2 * x, &v, 2);
+            }
+            break;
+        case k_convert_norm16:
+        case k_convert_snorm16:
+            for (uint32_t i = 0; i < w * f.components; i++) {
+                uint16_t v;
+                memcpy(&v, s + 2 * i, 2);
+                float value = f.conversion == k_convert_norm16 ? (float)v / 65535.0f : (float)(int16_t)v / 32767.0f;
+                if (value < -1.0f)
+                    value = -1.0f;
+                const uint16_t half = half_from_float(value);
+                memcpy(o + 2 * i, &half, 2);
+            }
+            break;
+        case k_convert_zero:
+            memset(o, 0, out_row);
+            break;
+        default:
+            memcpy(o, s, (size_t)w * source_bytes);
+            break;
+        }
+    }
+}
+
+GLenum gl_compare(uint32_t op) { return GL_NEVER + (op & 7u); } // GL_NEVER..GL_ALWAYS are the Xenos order
+
+GLenum gl_stencil_op(uint32_t op)
+{
+    static const GLenum k[8] = { GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP };
+    return k[op & 7u];
+}
+
+GLenum gl_blend_factor(uint32_t factor)
+{
+    static const GLenum k[] = { GL_ZERO, GL_ONE, GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_DST_COLOR,
+                                GL_ONE_MINUS_DST_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_DST_ALPHA,
+                                GL_ONE_MINUS_DST_ALPHA, GL_CONSTANT_COLOR, GL_ONE_MINUS_CONSTANT_COLOR,
+                                GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA, GL_SRC_ALPHA_SATURATE };
+    return factor < sizeof(k) / sizeof(k[0]) ? k[factor] : GL_ONE;
+}
+
+GLenum gl_blend_op(uint32_t op)
+{
+    static const GLenum k[] = { GL_FUNC_ADD, GL_FUNC_SUBTRACT, GL_FUNC_REVERSE_SUBTRACT, GL_MIN, GL_MAX };
+    return op < sizeof(k) / sizeof(k[0]) ? k[op] : GL_FUNC_ADD;
+}
+
+GLenum gl_topology(uint32_t topology)
+{
+    switch (topology) {
+    case k_gpu_topology_point_list: return GL_POINTS;
+    case k_gpu_topology_line_list: return GL_LINES;
+    case k_gpu_topology_line_strip: return GL_LINE_STRIP;
+    case k_gpu_topology_triangle_strip: return GL_TRIANGLE_STRIP;
+    case k_gpu_topology_triangle_fan: return GL_TRIANGLE_FAN;
+    case k_gpu_topology_patch_list: return GL_PATCHES;
+    default: return GL_TRIANGLES;
+    }
+}
+
+GLint gl_address(uint32_t mode)
+{
+    switch (mode) {
+    case k_gpu_address_mirrored_repeat: return GL_MIRRORED_REPEAT;
+    case k_gpu_address_clamp_to_edge: return GL_CLAMP_TO_EDGE;
+    case k_gpu_address_clamp_to_border: return GL_CLAMP_TO_BORDER;
+    case k_gpu_address_mirror_clamp_to_edge: return GL_MIRRORED_REPEAT; // not in GLES (caps say so)
+    default: return GL_REPEAT;
+    }
+}
+
+int32_t round_to_int(float value) { return value < 0.0f ? -(int32_t)(-value + 0.5f) : (int32_t)(value + 0.5f); }
+
+// ---- small containers ----
+
+template <typename T> struct s_array {
+    T *items;
+    uint32_t count, capacity;
+    T *push()
+    {
+        if (count == capacity) {
+            const uint32_t grown = capacity != 0 ? capacity * 2u : 16u;
+            T *more = (T *)realloc(items, grown * sizeof(T));
+            if (more == 0)
+                return 0;
+            items = more;
+            capacity = grown;
+        }
+        memset(&items[count], 0, sizeof(T));
+        return &items[count++];
+    }
+    void release()
+    {
+        free(items);
+        items = 0;
+        count = capacity = 0;
+    }
+};
+
+// ---- objects ----
+
+struct s_gles;
+
+// Objects carry a serial unique for the backend's life: the recording context's shadow of its bindings is keyed by it,
+// as GL names are reused once deleted (by any context) while a binding may still hold the old object.
+struct s_buffer {
+    GLuint name;
+    uint32_t size, usage, memory;
+    uint64_t serial;
+    uint8_t *mapped;      // upload / readback memory: the persistent mapping
+    bool flush_explicit;  // HALO3_GLES_EXPERIMENT=noncoherent: an upload buffer mapped without COHERENT
+};
+
+// HALO3_GLES_RENAME=1: a copy that replaces all of a one-level 2D image (a resolve) goes to another GL texture of the
+// image, one no frame in flight reads: the Mali driver waits on the CPU before it renders into a texture the GPU still
+// samples (glInvalidateFramebuffer took 4.4 ms per resolve copy). Up to k_image_renames textures per image.
+const uint32_t k_image_renames = 6;
+struct s_rename {
+    GLuint name;
+    uint64_t serial;     // its framebuffers and texture bindings are keyed by it
+    uint32_t frame;      // the last frame (frame_serial) that may read it
+};
+
+struct s_image;
+struct s_view {
+    s_image *image;
+    GLenum target;        // the texture's target (what it is sampled as)
+    GLint swizzle[4];     // GL_RED .. GL_ALPHA, GL_ZERO, GL_ONE per component
+};
+
+struct s_image {
+    GLuint name;
+    GLenum target;
+    s_gpu_image_desc desc;
+    s_gl_format format;
+    uint32_t source_bytes;   // bytes per texel (per block for BC) of the data the frontend gives
+    uint32_t block_size;     // texels per block side: 4 for BC, else 1
+    uint32_t allocated;      // its GL storage exists (textures: from their first upload)
+    uint32_t level_offset;   // the description's level that is GL level 0 (levels above it are not stored)
+    uint64_t serial;         // (framebuffer cache keys too)
+    GLint bound_swizzle[4];  // the texture object's swizzle now (the recording thread sets it)
+    s_view own, sampled, array, swizzled;
+    uint32_t has_swizzled;
+    // memory accounting (HALO3_FRAME_STATS): the GL storage, its level 0, the BC data it was decoded from
+    uint64_t bytes, level0_bytes, bc_bytes;
+    uint32_t uploaded_levels;  // bit per level the frontend uploaded
+    s_rename *renames;         // HALO3_GLES_RENAME: its textures (name / serial are the current one), or NULL
+    uint32_t rename_count, rename_current;
+    s_image *prev, *next;      // the backend's live images (lock held)
+};
+
+// A sampler and its variants for textures stored from a lower level (s_image::level_offset): LOD clamps shifted.
+const uint32_t k_sampler_shifts = 8;
+struct s_sampler {
+    GLuint name;
+    s_gpu_sampler_desc desc;
+    GLuint shifted[k_sampler_shifts];
+};
+
+struct s_buffer_binding {
+    s_buffer *buffer;
+    uint32_t offset, range;
+};
+
+struct s_group {
+    uintptr_t layout;        // k_layout_constants / k_layout_textures
+    uint32_t lifetime;
+    uint32_t serial;         // retired: freed once this frame is done
+    s_group *next;
+    s_buffer_binding buffers[k_group_buffers];
+    s_view *views[k_group_images];
+    const s_sampler *samplers[k_group_samplers];
+};
+
+// A program's texture unit: the bind group 1 image and sampler it takes (shader_pack.h version 5 contract).
+struct s_unit_binding {
+    uint16_t image_binding;   // XE_BINDING_TEX_<kind> + fetch
+    uint16_t sampler_binding; // XE_BINDING_SAMPLER + XE_SAMPLER_VARIANT_STRIDE * variant + fetch
+    GLenum target;
+    uint8_t unit;             // the GL texture unit
+};
+// A vertex element read through a buffer: a texture buffer at a unit (vertex stages) or a storage buffer (compute).
+struct s_buffer_binding_element {
+    uint8_t unit;             // texture unit (GL_TEXTURE_BUFFER) or storage buffer binding
+    uint8_t element;          // xe_vertex_fetch.element[k]
+    uint8_t storage;          // 1: a storage buffer
+};
+struct s_attribute_binding {
+    uint8_t location;         // XE_ATTR_k's location
+    uint8_t element;          // xe_vertex_fetch.element[k]
+};
+
+// A pack module (version 5: GLSL ES text, its record and units).
+struct s_shader {
+    uint32_t module_index;
+    s_shader_pack *pack;      // its text is decompressed while it compiles only (NULL: a module this backend cannot
+                              // compile, as a SPIR-V pack's)
+    s_shader_pack_file_glsl_module record;
+    const s_shader_pack_file_glsl_unit *units; // record.unit_count, in the pack (open while modules exist)
+};
+
+// HALO3_GLES_VERTEX_SPEC=1: a program's vertex shader specialized to the draw's vertex declaration. The translated
+// vertex shaders decode every element at run time from the XeVertexFetch block (bounds, endian swap, a decoder for
+// every format, the declaration's swizzle): with the element's description as constants (XE_VE_ELEMENT and friends,
+// patch_gles_shaders.py) the compiler folds that away, about half the vertex shader cycles on the Mali (malioc).
+// Per element k of `mask`: its xe_vertex_fetch element, unpack and denominator entries, and its stream's stride and
+// endian word. The generic program of such a vertex shader is linked only if a draw needs it (deferred).
+const uint32_t k_spec_words = 13;
+struct s_vspec {
+    uint64_t hash;
+    uint32_t mask;
+    uint32_t words[32][k_spec_words];
+};
+
+const uint32_t k_vs_unit_base = 16;  // vertex-stage texture units follow the fragment stage's 16
+const uint32_t k_buffer_elements = 16;
+
+struct s_program {
+    GLuint name;              // 0: did not link (draws with it are skipped)
+    s_shader *vertex, *geometry, *fragment, *compute;
+    uint32_t unit_count;
+    s_unit_binding units[k_units];
+    uint32_t buffer_count;
+    s_buffer_binding_element buffers[k_buffer_elements];
+    uint32_t attribute_count;
+    s_attribute_binding attributes[k_attributes];
+    uint32_t memexport;       // binds the export buffers at storage bindings 0-3
+    uint32_t ready;           // linked (or failed): set once by the thread that links it
+    uint32_t variant;         // k_variant_*
+    s_vspec *spec;            // its vertex elements as constants (HALO3_GLES_VERTEX_SPEC), or NULL
+    s_program *spec_program;  // the specialization of this program for the last draw's vertex declaration
+    const uint8_t *spec_fetch; // ... read from this XeVertexFetch block
+    uint32_t spec_frame;      // ... in this frame (frame_serial)
+    uint32_t deferred;        // 1: not linked yet (linked at its first draw without a specialization)
+    s_program *next;
+};
+// Program variants: the emitted text as is, or without the alpha test's discard (XE_ALPHA_TEST 0) for the pipelines
+// without an alpha test. A shader that may discard keeps the Mali from killing hidden pixels early (forward
+// pixel kill) and from writing depth early: in the jungle's overdraw ~30% of the main passes.
+const uint32_t k_variant_emitted = 0, k_variant_opaque = 1;
+
+// A program of the program list: its modules (vertex, geometry, fragment, compute; k_no_module: none), variant and
+// vertex specialization (mask 0: none).
+struct s_listed {
+    uint32_t modules[4];
+    uint32_t variant;
+    s_vspec spec;
+};
+
+struct s_pipeline {
+    uint32_t bind_point;
+    s_program *program;
+    s_gpu_graphics_state state;
+    GLenum mode;
+};
+
+struct s_render_target {
+    s_image *color;
+    s_buffer *readback;
+    uint32_t width, height, color_format, depth_format, pitch;
+};
+
+struct s_retired {
+    uint32_t serial;
+    s_buffer *buffer;
+    s_image *image;
+    s_group *group;
+};
+
+struct s_fbo {
+    GLuint name;
+    uint64_t key[GPU_MAX_COLOR_ATTACHMENTS + 1];
+    uint32_t last_use;
+};
+
+struct s_frame {
+    GLsync fence;
+    uint32_t serial;
+    s_group *groups;          // frame lifetime
+    GLuint queries[k_occlusion_records];
+    uint32_t query_count;
+};
+
+// The GL state the recording context has now, to skip what repeats.
+struct s_shadow {
+    bool valid;               // false: everything below is unknown (a new context, a clear or a copy changed it)
+    s_gpu_graphics_state state;
+    GLuint program;
+    GLuint draw_fbo;
+    int32_t viewport[4];
+    float depth_range[2];
+    int32_t scissor[4];
+    bool scissor_on;
+    uint64_t ubo[k_group_buffers];          // buffer serials
+    uint32_t ubo_offset[k_group_buffers], ubo_size[k_group_buffers];
+    uint64_t texture[k_units];              // image serials (dummies: k_dummy_serial + target)
+    GLenum texture_target[k_units];
+    GLuint sampler[k_units];
+    uint32_t sampler_epoch;
+    uint32_t active_unit;
+    uint64_t element_buffer;                // vertex array state: kept across invalidation
+    uint32_t attributes_enabled;            // bit per location (binding = location)
+    uint32_t attribute_words[k_attributes];
+    uint64_t binding_buffer[k_attributes];
+    uint32_t binding_offset[k_attributes], binding_stride[k_attributes];
+    uint64_t storage[16];                   // storage buffer bindings: buffer serials
+};
+const uint64_t k_dummy_serial = 1ull << 62;
+const uint64_t k_buffer_texture_serial = 1ull << 61; // a unit holding its texture buffer (g->buffer_textures)
+
+// ---- the backend ----
+
+const uint32_t k_profile_entries = 128;
+struct s_profile_entry {
+    char label[72];
+    double ms;
+    uint32_t count;
+    uint64_t vertices;             // draws: their vertex (index) counts
+    uint64_t range;                // indexed draws: their index ranges (max - min + 1: the vertices shaded)
+    double cpu_ms;                 // draws: in the draw calls themselves (the driver's CPU work)
+};
+struct s_cpu_split {
+    double binds, draws, waits;    // ms in prepare_draw's binds, in the glDraw* calls, waiting on frame fences
+    double start;                  // the window's start
+    uint32_t draw_count, frames;
+    clockid_t thread_clock;        // the recording thread's CPU clock
+    double thread_start;
+};
+// HALO3_GLES_SKIP_CYCLE="m,m;m;;m,m": sets of module numbers (vertex or fragment); each profile window (10 frames)
+// skips the draws of the next set's modules (an empty set: none), so the report shows what each set costs in the
+// pass as it is tiled (a draw's own glFinish timing at level 2 is not).
+const uint32_t k_skip_sets = 16, k_skip_modules = 32;
+struct s_skip_cycle {
+    uint32_t modules[k_skip_sets][k_skip_modules];
+    uint32_t counts[k_skip_sets];
+    uint32_t set_count, current;
+    uint64_t skipped;              // draws skipped in this window
+};
+struct s_profile {
+    uint32_t level;                // HALO3_GLES_PROFILE, 0: off (4: s_cpu_split only, no glFinish)
+    s_cpu_split cpu;
+    double last;                   // when the current entry's work began
+    int current;                   // its entry, -1: none
+    s_profile_entry entries[k_profile_entries];
+    uint32_t entry_count, frames;
+    s_skip_cycle skip;
+};
+
+// HALO3_GLES_EXPERIMENT: "discard" and "tiny" (apply_viewport_scissor), "noncoherent" (op_buffer_create), "flatfs"
+// (link_program), "mediump" (compile)
+enum { k_experiment_none, k_experiment_discard, k_experiment_tiny, k_experiment_noncoherent, k_experiment_flatfs,
+       k_experiment_mediump, k_experiment_occlusion };
+// HALO3_GLES_EXPERIMENT=occlusion: every draw that tests depth without writing it in a pass 400+ wide (the static
+// lighting pass, after the albedo pass laid the depth down) under a GL_ANY_SAMPLES_PASSED query; every 30 frames the
+// share of those draws and their indices that drew no pixel: what culling hidden objects could save at most
+const uint32_t k_occlusion_queries = 4096;
+struct s_occlusion_stats {
+    GLuint queries[k_occlusion_queries];
+    uint32_t counts[k_occlusion_queries];
+    uint32_t used, frames;
+    uint64_t draws, hidden_draws, indices, hidden_indices;
+};
+// HALO3_GLES_ZERO_RULE: exact (the Xenos 0 * anything = 0 on every multiply), min (its cheaper test, exact for
+// infinities: 15-25% fewer Mali cycles in the hot shaders) or off (IEEE multiplies: NaN blocks in the picture)
+enum { k_zero_rule_exact, k_zero_rule_min, k_zero_rule_off, k_zero_rule_materials };
+// HALO3_GLES_ZERO_RULE=materials: the modules of HALO3_GLES_ZERO_OFF_LIST (tools/zero_rule_materials.py: one module
+// number per line), as bits
+const uint32_t k_zero_off_bits = 8192;
+
+struct s_gles {
+    s_gpu_backend base;
+    EGLDisplay display;
+    EGLConfig config;
+    EGLContext share_context;      // the first context (the creating thread's); every other shares with it
+    bool surfaceless;              // EGL_KHR_surfaceless_context: thread contexts need no surface
+    bool norm16, buffer_storage, bgra_read, anisotropy;
+    float max_anisotropy;
+    uint32_t generation;           // tells this backend's thread contexts from an earlier one's
+    pthread_mutex_t lock;          // frames, retirement, group pools, program cache, thread contexts
+    pthread_mutex_t pack_lock;     // the shader pack's module decompression (its cache is not thread-safe)
+    s_array<EGLContext> contexts;
+    s_array<EGLSurface> context_surfaces;
+
+    // recording (the thread that begins frames)
+    EGLContext cmd_context;
+    GLuint vao, read_fbo, draw_fbo_scratch;
+    s_fbo fbos[k_fbo_cache];
+    uint32_t fbo_clock;
+    s_array<uint64_t> dead_images;  // serials whose framebuffers go (any thread adds, the recording thread purges)
+    s_shadow shadow;
+
+    uint32_t frames_in_flight;
+    uint32_t frame_slot;           // gpu_frame_index
+    uint32_t frame_serial;         // frames begun
+    uint32_t frame_passes;         // passes begun in this frame (profile labels)
+    uint32_t completed_serial;     // frames known done
+    uint32_t recording;
+    s_frame frames[GPU_FRAMES_MAX];
+    s_array<s_retired> retired;
+    s_group *free_groups;
+    s_array<s_group *> cached_groups;
+    uint64_t object_serial;        // s_buffer / s_image serials (atomic)
+    uint32_t sampler_epoch;        // bumped when a sampler is deleted (its name may come back)
+    uint32_t view_epoch;
+    uint32_t pipelines_created;
+    s_image *images;               // live images (memory report)
+    uint64_t buffer_bytes;         // live buffers (atomic)
+    uint32_t memory_report;        // frames between memory reports (HALO3_FRAME_STATS), 0: none
+    uint32_t texture_max;          // HALO3_GLES_TEXTURE_MAX: textures' stored size at most (levels above dropped), 0: all
+    bool bc1_565;                  // opaque BC1 as RGB565 (HALO3_GLES_BC1_565=0: RGBA8)
+    bool etc2;                     // BC1 (opaque) / BC2 / BC3 / BC4 / BC5 transcoded to ETC2 / EAC (HALO3_GLES_ETC2=0: decoded)
+
+    // rendering
+    uint32_t rendering, rendering_width, rendering_height;
+    uint32_t attachment_count;
+    uint8_t attachment_class[GPU_MAX_COLOR_ATTACHMENTS];
+    s_image *rendering_depth;
+    s_image *attachments[GPU_MAX_COLOR_ATTACHMENTS];
+    int32_t viewport[4];
+    float depth_range[2];
+    int32_t scissor[4];
+
+    // binds for the next draw
+    const s_pipeline *pipeline;
+    s_gpu_graphics_state state;
+    s_group *groups[2];
+    uint32_t dynamic_offsets[GPU_MAX_DYNAMIC_OFFSETS];
+    uint32_t dynamic_offset_count;
+    s_buffer *streams[GPU_XENOS_STREAM_VIEWS];
+    s_buffer *exports[GPU_XENOS_EXPORT_VIEWS];
+    s_buffer *index_buffer;
+    uint32_t index_offset;
+    GLenum index_type;
+    uint32_t index_size;
+    uint32_t occlusion_active;
+    uint32_t draws_skipped, draws;
+    uint32_t trace_frame;          // HALO3_GLES_TRACE: the frame whose operations are logged
+
+    // shaders
+    s_shader **modules;
+    uint32_t module_count;
+    s_program *programs;
+    uint32_t spirv_test;
+
+    // fallbacks for unbound texture bindings, by target
+    GLuint dummy_2d, dummy_3d, dummy_cube, dummy_array;
+    GLuint buffer_textures[k_units];   // texture buffers of vertex elements read at other indices, by unit
+    uint64_t buffer_texture_serial[k_units]; // the buffer each holds (its serial) and the bytes it shows
+    uint32_t buffer_texture_size[k_units];
+    GLuint helper_programs[16];        // the helper passes (e_helper), made on first use
+    uint8_t helper_failed[16];
+    GLuint helper_sampler;             // nearest, clamped: the helper passes' texelFetch
+    bool log_links;                    // HALO3_GLES_LOG_LINKS=1: each program link's time and the process's rss
+    uint32_t experiment;               // HALO3_GLES_EXPERIMENT (k_experiment_*: measurements, wrong pictures)
+    s_occlusion_stats *occlusion;      // HALO3_GLES_EXPERIMENT=occlusion
+    uint32_t zero_rule;                // HALO3_GLES_ZERO_RULE (k_zero_rule_*)
+    uint8_t zero_off_modules[k_zero_off_bits / 8]; // k_zero_rule_materials: the material modules
+    bool vertex_spec;                  // HALO3_GLES_VERTEX_SPEC=1 (s_vspec)
+    bool rename;                       // HALO3_GLES_RENAME=1 (s_rename)
+    uint32_t programs_linked, programs_loaded;
+    char driver[256];                  // GL_RENDERER and GL_VERSION (program binary cache keys)
+    char cache_dir[512];               // the program binary cache, empty: none
+    FILE *program_list;                // <cache_dir>/programs.list, open to add to (0: none)
+    s_array<s_listed> listed;          // its programs
+    uint32_t compile_min_mb;           // HALO3_GLES_COMPILE_MIN_MB: in game, compile only with this much available
+    bool allocator_reports;            // HALO3_GLES_MEMORY=1
+    s_profile profile;                 // HALO3_GLES_PROFILE
+    double allocator_report_ms;
+    uint64_t upload_bytes;
+    uint32_t max_texture_buffer_bytes;
+
+    // presentation
+    EGLSurface window_surface;
+    EGLContext window_context;     // the context the window surface is current with
+    uint32_t window_system;
+    uint32_t swap_interval;
+    uint32_t swapchain_width, swapchain_height;
+};
+
+s_gles *self_of(const s_gpu_backend *gpu) { return (s_gles *)gpu; }
+s_buffer *buffer_of(const s_gpu_buffer *buffer) { return (s_buffer *)buffer; }
+s_image *image_of(const s_gpu_image *image) { return (s_image *)image; }
+// HALO3_GLES_TRACE: this frame's operations are logged
+bool tracing(const s_gles *g) { return g->trace_frame != 0 && g->frame_serial == g->trace_frame; }
+
+double now_ms()
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+// ---- HALO3_GLES_PROFILE ----
+// 1: where the recording thread's frames go: a glFinish at each render pass, helper pass, copy and upload charges the
+// time since the previous one (GPU and CPU) to it; 2: each draw too, by its program's modules. Every 10 frames, a
+// table of the costliest. The glFinishes make frames slower, the shares stay telling.
+int profile_entry(s_profile &p, const char *label)
+{
+    for (uint32_t i = 0; i < p.entry_count; i++)
+        if (strcmp(p.entries[i].label, label) == 0)
+            return (int)i;
+    if (p.entry_count == k_profile_entries)
+        return -1;
+    s_profile_entry &e = p.entries[p.entry_count];
+    snprintf(e.label, sizeof(e.label), "%s", label);
+    e.ms = 0.0;
+    e.count = 0;
+    e.vertices = 0;
+    e.range = 0;
+    e.cpu_ms = 0.0;
+    return (int)p.entry_count++;
+}
+
+// Charges the time since the last mark to the current entry and makes `entry` current. Returns the previous one.
+int profile_switch(s_gles *g, int entry, bool counted)
+{
+    s_profile &p = g->profile;
+    if (p.level != 5)
+        g_gl.glFinish(); // (5: wall time between the marks as it comes: where the recording thread blocks)
+    const double now = now_ms();
+    if (p.current >= 0)
+        p.entries[p.current].ms += now - p.last;
+    const int previous = p.current;
+    p.current = entry;
+    if (entry >= 0 && counted)
+        p.entries[entry].count++;
+    p.last = now;
+    return previous;
+}
+
+// Begins work of `label` (at profile level `level` and above); returns what to give profile_end to resume the work
+// it interrupts, -2 when not profiling.
+int profile_begin(s_gles *g, uint32_t level, const char *format, ...)
+{
+    if ((g->profile.level == 5 ? 1u : g->profile.level) < level || g->profile.level == 4)
+        return -2;
+    char label[sizeof(s_profile_entry::label)];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(label, sizeof(label), format, args);
+    va_end(args);
+    return profile_switch(g, profile_entry(g->profile, label), true);
+}
+
+void profile_end(s_gles *g, int previous)
+{
+    if (previous != -2)
+        profile_switch(g, previous, false);
+}
+
+double clock_ms(clockid_t clock)
+{
+    struct timespec t;
+    clock_gettime(clock, &t);
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec / 1e6;
+}
+
+// HALO3_GLES_PROFILE=4: every 10 frames, the recording thread's wall time split (binds, draw calls, fence waits) and
+// its CPU time, without glFinish.
+void cpu_split_report(s_gles *g)
+{
+    s_cpu_split &c = g->profile.cpu;
+    const double now = now_ms();
+    if (c.frames == 0) {
+        pthread_getcpuclockid(pthread_self(), &c.thread_clock);
+        c.thread_start = clock_ms(c.thread_clock);
+        c.start = now;
+    }
+    if (++c.frames <= 10)
+        return;
+    const double n = (double)(c.frames - 1u), cpu = clock_ms(c.thread_clock) - c.thread_start;
+    log_text("cpu split: %.1f ms/frame wall, recording thread cpu %.1f ms; binds %.1f, draw calls %.1f (%.0f draws, "
+             "%.3f ms each), fence waits %.1f ms/frame\n", (now - c.start) / n, cpu / n, c.binds / n, c.draws / n,
+             c.draw_count / n, c.draw_count != 0 ? c.draws / c.draw_count : 0.0, c.waits / n);
+    const clockid_t clock = c.thread_clock;
+    memset(&c, 0, sizeof(c));
+    c.thread_clock = clock;
+    c.frames = 1;
+    c.thread_start = clock_ms(clock);
+    c.start = now;
+}
+
+void profile_report(s_gles *g)
+{
+    s_profile &p = g->profile;
+    if (p.level == 4) {
+        cpu_split_report(g);
+        return;
+    }
+    if (++p.frames < 10)
+        return;
+    double total = 0.0;
+    for (uint32_t i = 0; i < p.entry_count; i++)
+        total += p.entries[i].ms;
+    if (p.skip.set_count != 0) {
+        char text[256];
+        size_t used = 0;
+        text[0] = 0;
+        for (uint32_t i = 0; i < p.skip.counts[p.skip.current] && used + 12 < sizeof(text); i++)
+            used += (size_t)snprintf(text + used, sizeof(text) - used, i ? ",%u" : "%u", p.skip.modules[p.skip.current][i]);
+        log_text("profile: skip set %u (%s): %.1f draws/frame skipped\n", p.skip.current, used ? text : "none",
+                 (double)p.skip.skipped / p.frames);
+        p.skip.current = (p.skip.current + 1) % p.skip.set_count;
+        p.skip.skipped = 0;
+    }
+    log_text("profile: %u frames, %.1f ms/frame (glFinish at each boundary)\n", p.frames, total / p.frames);
+    for (uint32_t shown = 0; shown < 24; shown++) {
+        int best = -1;
+        for (uint32_t i = 0; i < p.entry_count; i++)
+            if (p.entries[i].ms >= 0.0 && (best < 0 || p.entries[i].ms > p.entries[best].ms))
+                best = (int)i;
+        if (best < 0 || p.entries[best].ms < 0.05 * p.frames)
+            break;
+        const s_profile_entry &e = p.entries[best];
+        log_text("profile: %7.2f ms/frame %5.1f%% %6.1f/frame %7.0f vertices %8.0f index range, %6.2f ms in draw "
+                 "calls  %s\n", e.ms / p.frames, 100.0 * e.ms / total, (double)e.count / p.frames,
+                 (double)e.vertices / p.frames, (double)e.range / p.frames, e.cpu_ms / p.frames, e.label);
+        p.entries[best].ms = -1.0; // shown
+    }
+    p.entry_count = 0;
+    p.frames = 0;
+    p.current = -1;
+}
+
+struct s_lock {
+    pthread_mutex_t *m;
+    explicit s_lock(pthread_mutex_t *mutex) : m(mutex) { pthread_mutex_lock(m); }
+    ~s_lock() { pthread_mutex_unlock(m); }
+};
+
+// ---- contexts ----
+
+struct s_thread_context {
+    const s_gles *gpu;
+    uint32_t generation;
+    EGLContext context;
+    EGLSurface surface;           // its pbuffer (NULL with surfaceless contexts)
+};
+__thread s_thread_context t_context;
+uint32_t g_generation;
+
+EGLContext create_context(s_gles *g, EGLContext share)
+{
+    const EGLint debug = getenv("HALO3_GLES_DEBUG") != 0 && getenv("HALO3_GLES_DEBUG")[0] == '1';
+    const EGLint attributes[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_CONTEXT_FLAGS_KHR,
+                                  debug ? EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR : 0, EGL_NONE };
+    EGLContext context = g_gl.eglCreateContext(g->display, g->config, share, attributes);
+    if (context == EGL_NO_CONTEXT && debug) {
+        const EGLint plain[] = { EGL_CONTEXT_MAJOR_VERSION, 3, EGL_CONTEXT_MINOR_VERSION, 2, EGL_NONE };
+        context = g_gl.eglCreateContext(g->display, g->config, share, plain);
+    }
+    return context;
+}
+
+void debug_callback(GLenum, GLenum type, GLuint, GLenum severity, GLsizei, const GLchar *message, const void *)
+{
+    if (type == GL_DEBUG_TYPE_ERROR || severity == GL_DEBUG_SEVERITY_HIGH)
+        log_text("GL: %s\n", message);
+}
+
+void context_setup(void)
+{
+    if (g_gl.glDebugMessageCallback != 0 && getenv("HALO3_GLES_DEBUG") != 0) {
+        g_gl.glEnable(GL_DEBUG_OUTPUT);
+        g_gl.glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        g_gl.glDebugMessageCallback(debug_callback, 0);
+    }
+    g_gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    g_gl.glPixelStorei(GL_PACK_ALIGNMENT, 1);
+}
+
+// Makes this thread's context of g current (creating it the first time). false when it cannot be had.
+bool gl_enter(s_gles *g)
+{
+    if (t_context.gpu == g && t_context.generation == g->generation && t_context.context != EGL_NO_CONTEXT)
+        return true;
+    s_lock lock(&g->lock);
+    EGLContext context = create_context(g, g->share_context);
+    if (context == EGL_NO_CONTEXT) {
+        log_text("eglCreateContext for a thread failed (0x%x)\n", g_gl.eglGetError());
+        return false;
+    }
+    EGLSurface surface = EGL_NO_SURFACE;
+    if (!g->surfaceless) {
+        const EGLint size[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+        surface = g_gl.eglCreatePbufferSurface(g->display, g->config, size);
+    }
+    if (!g_gl.eglMakeCurrent(g->display, surface, surface, context)) {
+        log_text("eglMakeCurrent for a thread failed (0x%x)\n", g_gl.eglGetError());
+        g_gl.eglDestroyContext(g->display, context);
+        if (surface != EGL_NO_SURFACE)
+            g_gl.eglDestroySurface(g->display, surface);
+        return false;
+    }
+    if (EGLContext *slot = g->contexts.push())
+        *slot = context;
+    char name[32] = {};
+    pthread_getname_np(pthread_self(), name, sizeof(name));
+    log_text("context %u for thread %s (%ld)\n", g->contexts.count, name, (long)gettid());
+    if (EGLSurface *slot = g->context_surfaces.push())
+        *slot = surface;
+    t_context.gpu = g;
+    t_context.generation = g->generation;
+    t_context.context = context;
+    t_context.surface = surface;
+    context_setup();
+    return true;
+}
+
+bool on_cmd_thread(const s_gles *g) { return t_context.gpu == g && t_context.context == g->cmd_context; }
+
+// HALO3_GLES_PROFILE: an operation's time on the recording thread under its own entry (then what it interrupted
+// goes on).
+struct s_profile_scope {
+    s_gles *g;
+    int resume;
+    s_profile_scope(s_gles *gles, const char *label)
+        : g(gles), resume(gles->profile.level != 0 && on_cmd_thread(gles) ? profile_begin(gles, 1, "%s", label) : -2)
+    {
+        if (tracing(gles) && on_cmd_thread(gles))
+            log_text("trace %s%s\n", label, gles->rendering ? " (in a pass)" : "");
+    }
+    ~s_profile_scope() { profile_end(g, resume); }
+};
+
+// Work this thread submitted is complete before the recording thread can use it (another context).
+void sync_worker(s_gles *g)
+{
+    if (!on_cmd_thread(g))
+        g_gl.glFinish();
+}
+
+GLuint make_dummy(GLenum target)
+{
+    GLuint name = 0;
+    g_gl.glGenTextures(1, &name);
+    g_gl.glBindTexture(target, name);
+    static const uint8_t zero[4 * 6] = {};
+    if (target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP) {
+        g_gl.glTexStorage2D(target, 1, GL_RGBA8, 1, 1);
+        if (target == GL_TEXTURE_2D)
+            g_gl.glTexSubImage2D(target, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+        else
+            for (GLenum face = 0; face < 6; face++)
+                g_gl.glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, 0, 0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE,
+                                     zero);
+    } else {
+        g_gl.glTexStorage3D(target, 1, GL_RGBA8, 1, 1, 1);
+        g_gl.glTexSubImage3D(target, 0, 0, 0, 0, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, zero);
+    }
+    g_gl.glBindTexture(target, 0);
+    return name;
+}
+
+GLuint dummy_for(const s_gles *g, GLenum target)
+{
+    switch (target) {
+    case GL_TEXTURE_3D: return g->dummy_3d;
+    case GL_TEXTURE_CUBE_MAP: return g->dummy_cube;
+    case GL_TEXTURE_2D_ARRAY: return g->dummy_array;
+    default: return g->dummy_2d;
+    }
+}
+
+void fbo_forget_all(s_gles *g)
+{
+    for (s_fbo &f : g->fbos)
+        f.name = 0;
+    g->read_fbo = g->draw_fbo_scratch = 0;
+    g->vao = 0;
+    g->shadow.valid = false;
+}
+
+// The recording thread's context (the thread that records frames). Framebuffers and the vertex array are its own:
+// if recording moves to another thread they are made again there.
+bool cmd_enter(s_gles *g)
+{
+    if (t_context.gpu == g && t_context.context == g->cmd_context && g->cmd_context != EGL_NO_CONTEXT &&
+        t_context.generation == g->generation)
+        return true;
+    if (!gl_enter(g))
+        return false;
+    if (g->cmd_context != t_context.context) {
+        if (g->cmd_context != EGL_NO_CONTEXT)
+            log_text("recording moved to another thread: its framebuffers are made again\n");
+        g->cmd_context = t_context.context;
+        fbo_forget_all(g);
+    }
+    if (g->vao == 0) {
+        g_gl.glGenVertexArrays(1, &g->vao);
+        g_gl.glBindVertexArray(g->vao);
+        g_gl.glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+        g_gl.glDisable(GL_DITHER);
+        memset(&g->shadow, 0, sizeof(g->shadow));
+    }
+    return true;
+}
+
+// ---- framebuffers ----
+
+void attach(GLenum framebuffer, GLenum attachment, const s_image *image, uint32_t level, uint32_t layer)
+{
+    if (image == 0) {
+        g_gl.glFramebufferTexture2D(framebuffer, attachment, GL_TEXTURE_2D, 0, 0);
+        return;
+    }
+    switch (image->target) {
+    case GL_TEXTURE_CUBE_MAP:
+        g_gl.glFramebufferTexture2D(framebuffer, attachment, GL_TEXTURE_CUBE_MAP_POSITIVE_X + layer, image->name,
+                                    (GLint)level);
+        break;
+    case GL_TEXTURE_3D:
+    case GL_TEXTURE_2D_ARRAY:
+        g_gl.glFramebufferTextureLayer(framebuffer, attachment, image->name, (GLint)level, (GLint)layer);
+        break;
+    default:
+        g_gl.glFramebufferTexture2D(framebuffer, attachment, GL_TEXTURE_2D, image->name, (GLint)level);
+        break;
+    }
+}
+
+GLenum depth_attachment(const s_image *image)
+{
+    return image->format.format == GL_DEPTH_STENCIL ? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT;
+}
+
+// The shadow's draw framebuffer is always exact (everything that binds one records it).
+void bind_draw_framebuffer(s_gles *g, GLuint name)
+{
+    if (g->shadow.draw_fbo != name) {
+        g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, name);
+        g->shadow.draw_fbo = name;
+    }
+}
+
+void purge_dead_framebuffers(s_gles *g)
+{
+    if (g->dead_images.count == 0)
+        return;
+    s_lock lock(&g->lock);
+    for (uint32_t d = 0; d < g->dead_images.count; d++)
+        for (s_fbo &f : g->fbos) {
+            if (f.name == 0)
+                continue;
+            for (uint64_t key : f.key)
+                if (key == g->dead_images.items[d]) {
+                    if (g->shadow.draw_fbo == f.name)
+                        g->shadow.draw_fbo = 0; // deleting the bound framebuffer binds 0
+                    g_gl.glDeleteFramebuffers(1, &f.name);
+                    f.name = 0;
+                    break;
+                }
+        }
+    g->dead_images.count = 0;
+}
+
+GLuint framebuffer_for(s_gles *g, s_image *const *colors, uint32_t count, s_image *depth)
+{
+    uint64_t key[GPU_MAX_COLOR_ATTACHMENTS + 1] = {};
+    for (uint32_t i = 0; i < count; i++)
+        key[i] = colors[i] != 0 ? colors[i]->serial : 0;
+    key[GPU_MAX_COLOR_ATTACHMENTS] = depth != 0 ? depth->serial : 0;
+    s_fbo *victim = &g->fbos[0];
+    for (s_fbo &f : g->fbos) {
+        if (f.name != 0 && memcmp(f.key, key, sizeof(key)) == 0) {
+            f.last_use = ++g->fbo_clock;
+            return f.name;
+        }
+        if (f.name == 0 || (victim->name != 0 && f.last_use < victim->last_use))
+            victim = &f;
+    }
+    if (victim->name != 0) {
+        if (g->shadow.draw_fbo == victim->name)
+            g->shadow.draw_fbo = 0;
+        g_gl.glDeleteFramebuffers(1, &victim->name);
+    }
+    GLuint name = 0;
+    g_gl.glGenFramebuffers(1, &name);
+    g_gl.glBindFramebuffer(GL_DRAW_FRAMEBUFFER, name);
+    g->shadow.draw_fbo = name;
+    GLenum buffers[GPU_MAX_COLOR_ATTACHMENTS] = {};
+    for (uint32_t i = 0; i < count; i++) {
+        if (colors[i] != 0) {
+            attach(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, colors[i], 0, 0);
+            buffers[i] = GL_COLOR_ATTACHMENT0 + i;
+        }
+    }
+    g_gl.glDrawBuffers((GLsizei)(count != 0 ? count : 1), buffers);
+    if (depth != 0)
+        attach(GL_DRAW_FRAMEBUFFER, depth_attachment(depth), depth, 0, 0);
+    const GLenum status = g_gl.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE)
+        log_text("framebuffer incomplete (0x%x): %u colors (%s ...), depth %s\n", status, count,
+                 count != 0 && colors[0] != 0 ? gpu_format_name(colors[0]->desc.format) : "none",
+                 depth != 0 ? gpu_format_name(depth->desc.format) : "none");
+    victim->name = name;
+    memcpy(victim->key, key, sizeof(key));
+    victim->last_use = ++g->fbo_clock;
+    return name;
+}
+
+// The scratch read / draw framebuffers of copies, readbacks and the present, with one attachment. Level 0 of a 2D image
+// gets its own cached framebuffer (framebuffer_for): attaching another texture to a framebuffer the GPU still renders
+// with makes the Mali driver wait for it on the CPU (4.9 ms per resolve copy into one shared scratch framebuffer).
+void bind_scratch(s_gles *g, GLenum target, const s_image *image, uint32_t level, uint32_t layer)
+{
+    if (level == 0 && layer == 0 && image->target == GL_TEXTURE_2D) {
+        s_image *const attached = (s_image *)image;
+        const bool depth_image = image->format.cls == k_class_depth;
+        const GLuint cached = depth_image ? framebuffer_for(g, 0, 0, attached) : framebuffer_for(g, &attached, 1, 0);
+        if (cached != 0) {
+            if (target == GL_READ_FRAMEBUFFER) {
+                g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, cached);
+                if (!depth_image)
+                    g_gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
+            } else {
+                bind_draw_framebuffer(g, cached);
+            }
+            return;
+        }
+    }
+    GLuint *name = target == GL_READ_FRAMEBUFFER ? &g->read_fbo : &g->draw_fbo_scratch;
+    if (*name == 0)
+        g_gl.glGenFramebuffers(1, name);
+    g_gl.glBindFramebuffer(target, *name);
+    if (target == GL_DRAW_FRAMEBUFFER)
+        g->shadow.draw_fbo = *name;
+    const bool depth = image->format.cls == k_class_depth;
+    // one attachment at a time: clear the other kind's
+    attach(target, GL_COLOR_ATTACHMENT0, depth ? 0 : image, level, layer);
+    attach(target, GL_DEPTH_STENCIL_ATTACHMENT, depth ? image : 0, level, layer);
+    if (!depth) {
+        const GLenum buffer = GL_COLOR_ATTACHMENT0;
+        if (target == GL_READ_FRAMEBUFFER)
+            g_gl.glReadBuffer(buffer);
+        else
+            g_gl.glDrawBuffers(1, &buffer);
+    }
+}
+
+// ---- state ----
+
+void set_unit(s_gles *g, uint32_t unit)
+{
+    if (g->shadow.active_unit != unit) {
+        g_gl.glActiveTexture(GL_TEXTURE0 + unit);
+        g->shadow.active_unit = unit;
+    }
+}
+
+// A texture bound outside a draw (creation, uploads) on the recording thread replaced the active unit's binding.
+void forget_active_texture(s_gles *g)
+{
+    if (on_cmd_thread(g))
+        g->shadow.texture[g->shadow.active_unit] = 0;
+}
+
+void apply_viewport_scissor(s_gles *g)
+{
+    s_shadow &s = g->shadow;
+    if (!s.valid || memcmp(s.viewport, g->viewport, sizeof(s.viewport)) != 0) {
+        g_gl.glViewport(g->viewport[0], g->viewport[1], g->viewport[2], g->viewport[3]);
+        memcpy(s.viewport, g->viewport, sizeof(s.viewport));
+    }
+    if (!s.valid || s.depth_range[0] != g->depth_range[0] || s.depth_range[1] != g->depth_range[1]) {
+        g_gl.glDepthRangef(g->depth_range[0], g->depth_range[1]);
+        s.depth_range[0] = g->depth_range[0];
+        s.depth_range[1] = g->depth_range[1];
+    }
+    if (!s.valid || !s.scissor_on) {
+        g_gl.glEnable(GL_SCISSOR_TEST);
+        s.scissor_on = true;
+    }
+    if (!s.valid || memcmp(s.scissor, g->scissor, sizeof(s.scissor)) != 0) {
+        g_gl.glScissor(g->scissor[0], g->scissor[1], g->scissor[2], g->scissor[3]);
+        memcpy(s.scissor, g->scissor, sizeof(s.scissor));
+    }
+    // HALO3_GLES_EXPERIMENT (measurements, wrong pictures): in passes 400 wide or more (the screen's and the shadow
+    // maps), "discard": no primitive past the vertex stage (the vertex work alone); "tiny": an 8x8 viewport (the
+    // vertex and tiler work, few pixels); "flatfs" (link_program): every fragment shader a constant colour
+    if (g->experiment == k_experiment_discard || g->experiment == k_experiment_tiny) {
+        static bool discarding = false;
+        const bool big = g->rendering_width >= 400;
+        if (g->experiment == k_experiment_discard && big != discarding) {
+            if (big)
+                g_gl.glEnable(GL_RASTERIZER_DISCARD);
+            else
+                g_gl.glDisable(GL_RASTERIZER_DISCARD);
+            discarding = big;
+        } else if (g->experiment == k_experiment_tiny && big) {
+            g_gl.glViewport(0, 0, 8, 8);
+            s.viewport[2] = -1; // set again at the next draw
+        }
+    }
+}
+
+void apply_stencil_face(GLenum face, const s_gpu_stencil_face &f)
+{
+    g_gl.glStencilFuncSeparate(face, gl_compare(f.compare_op), (GLint)f.reference, f.compare_mask);
+    g_gl.glStencilOpSeparate(face, gl_stencil_op(f.fail_op), gl_stencil_op(f.depth_fail_op), gl_stencil_op(f.pass_op));
+    g_gl.glStencilMaskSeparate(face, f.write_mask);
+}
+
+void enable(GLenum cap, bool on)
+{
+    if (on)
+        g_gl.glEnable(cap);
+    else
+        g_gl.glDisable(cap);
+}
+
+// The fixed-function state of the draw, against what the context has.
+void apply_state(s_gles *g, const s_gpu_graphics_state &n)
+{
+    s_shadow &sh = g->shadow;
+    const s_gpu_graphics_state &o = sh.state;
+    const bool all = !sh.valid;
+    if (all || o.cull_mode != n.cull_mode) {
+        enable(GL_CULL_FACE, n.cull_mode != k_gpu_cull_none);
+        if (n.cull_mode != k_gpu_cull_none)
+            g_gl.glCullFace(n.cull_mode == k_gpu_cull_front ? GL_FRONT : GL_BACK);
+    }
+    // the vertex shaders flip y (D3D's row order in GL's window space), which mirrors the winding: D3D's clockwise
+    // front faces are GL's counter-clockwise ones
+    if (all || o.front_face != n.front_face)
+        g_gl.glFrontFace(n.front_face == k_gpu_front_face_clockwise ? GL_CCW : GL_CW);
+    if (all || o.depth_test != n.depth_test || o.depth_write != n.depth_write || o.depth_compare != n.depth_compare) {
+        // GL writes depth only with its test on: a write without a test is a test that always passes
+        enable(GL_DEPTH_TEST, n.depth_test != 0 || n.depth_write != 0);
+        g_gl.glDepthFunc(n.depth_test != 0 ? gl_compare(n.depth_compare) : gl_compare(k_gpu_compare_always));
+        g_gl.glDepthMask(n.depth_write != 0 ? GL_TRUE : GL_FALSE);
+    }
+    if (all || o.depth_bias_enable != n.depth_bias_enable || o.depth_bias_constant != n.depth_bias_constant ||
+        o.depth_bias_slope != n.depth_bias_slope) {
+        enable(GL_POLYGON_OFFSET_FILL, n.depth_bias_enable != 0);
+        if (n.depth_bias_enable)
+            g_gl.glPolygonOffset(n.depth_bias_slope, n.depth_bias_constant);
+    }
+    if (all || o.stencil_test != n.stencil_test || memcmp(&o.stencil_front, &n.stencil_front, sizeof(n.stencil_front)) ||
+        memcmp(&o.stencil_back, &n.stencil_back, sizeof(n.stencil_back))) {
+        enable(GL_STENCIL_TEST, n.stencil_test != 0);
+        apply_stencil_face(GL_FRONT, n.stencil_front);
+        apply_stencil_face(GL_BACK, n.stencil_back);
+    }
+    if (all || o.alpha_to_coverage != n.alpha_to_coverage)
+        enable(GL_SAMPLE_ALPHA_TO_COVERAGE, n.alpha_to_coverage != 0);
+    for (uint32_t i = 0; i < GPU_MAX_COLOR_ATTACHMENTS; i++) {
+        const s_gpu_blend_attachment &b = n.blend[i];
+        const s_gpu_blend_attachment &p = o.blend[i];
+        if (!all && memcmp(&b, &p, sizeof(b)) == 0)
+            continue;
+        if (b.enable) {
+            g_gl.glEnablei(GL_BLEND, i);
+            g_gl.glBlendFuncSeparatei(i, gl_blend_factor(b.src_color), gl_blend_factor(b.dst_color),
+                                      gl_blend_factor(b.src_alpha), gl_blend_factor(b.dst_alpha));
+            g_gl.glBlendEquationSeparatei(i, gl_blend_op(b.color_op), gl_blend_op(b.alpha_op));
+        } else {
+            g_gl.glDisablei(GL_BLEND, i);
+        }
+        g_gl.glColorMaski(i, (b.write_mask & GPU_COLOR_WRITE_R) != 0, (b.write_mask & GPU_COLOR_WRITE_G) != 0,
+                          (b.write_mask & GPU_COLOR_WRITE_B) != 0, (b.write_mask & GPU_COLOR_WRITE_A) != 0);
+    }
+    if (all || memcmp(o.blend_constants, n.blend_constants, sizeof(n.blend_constants)) != 0)
+        g_gl.glBlendColor(n.blend_constants[0], n.blend_constants[1], n.blend_constants[2], n.blend_constants[3]);
+    sh.state = n;
+}
+
+// ---- frames, retirement ----
+
+void wait_fence(s_gles *g, s_frame &frame)
+{
+    if (frame.fence == 0)
+        return;
+    const double start = g->profile.level == 4 ? now_ms() : 0.0;
+    for (;;) {
+        const GLenum result = g_gl.glClientWaitSync(frame.fence, GL_SYNC_FLUSH_COMMANDS_BIT, 1000000000ull);
+        if (result == GL_ALREADY_SIGNALED || result == GL_CONDITION_SATISFIED)
+            break;
+        if (result == GL_WAIT_FAILED) {
+            LOG_ONCE("glClientWaitSync failed (0x%x)\n", g_gl.glGetError());
+            break;
+        }
+    }
+    g_gl.glDeleteSync(frame.fence);
+    frame.fence = 0;
+    if (g->profile.level == 4)
+        g->profile.cpu.waits += now_ms() - start;
+    if ((int32_t)(frame.serial - g->completed_serial) > 0)
+        g->completed_serial = frame.serial;
+}
+
+void free_group(s_gles *g, s_group *group)
+{
+    group->next = g->free_groups;
+    g->free_groups = group;
+}
+
+void destroy_buffer_now(s_gles *g, s_buffer *buffer)
+{
+    if (buffer->name != 0)
+        g_gl.glDeleteBuffers(1, &buffer->name);
+    __atomic_sub_fetch(&g->buffer_bytes, (uint64_t)buffer->size, __ATOMIC_RELAXED);
+    free(buffer);
+}
+
+// Lock held.
+void destroy_image_now(s_gles *g, s_image *image)
+{
+    if (image->renames != 0) {
+        for (uint32_t i = 0; i < image->rename_count; i++) {
+            s_rename &r = image->renames[i];
+            if (i != image->rename_current) {
+                g_gl.glDeleteTextures(1, &r.name);
+                if (uint64_t *dead = g->dead_images.push())
+                    *dead = r.serial;
+            }
+        }
+        free(image->renames);
+    }
+    if (image->name != 0)
+        g_gl.glDeleteTextures(1, &image->name);
+    if (image->prev != 0)
+        image->prev->next = image->next;
+    else if (g->images == image)
+        g->images = image->next;
+    if (image->next != 0)
+        image->next->prev = image->prev;
+    if (uint64_t *dead = g->dead_images.push())
+        *dead = image->serial;
+    free(image);
+}
+
+// Retired objects whose frames are done (lock held).
+void collect_retired(s_gles *g)
+{
+    uint32_t kept = 0;
+    for (uint32_t i = 0; i < g->retired.count; i++) {
+        s_retired &r = g->retired.items[i];
+        if ((int32_t)(r.serial - g->completed_serial) > 0) {
+            g->retired.items[kept++] = r;
+            continue;
+        }
+        if (r.buffer != 0)
+            destroy_buffer_now(g, r.buffer);
+        if (r.image != 0)
+            destroy_image_now(g, r.image);
+        if (r.group != 0)
+            free_group(g, r.group);
+    }
+    g->retired.count = kept;
+}
+
+void retire(s_gles *g, s_buffer *buffer, s_image *image, s_group *group)
+{
+    s_lock lock(&g->lock);
+    s_retired *r = g->retired.push();
+    if (r == 0)
+        return;
+    r->serial = g->frame_serial + 1u; // the frame recording now, and one more for a record queue behind it
+    r->buffer = buffer;
+    r->image = image;
+    r->group = group;
+}
+
+// ---- operations: backend ----
+
+void op_destroy(s_gpu_backend *gpu);
+
+gpu_result op_wait_idle(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (!gl_enter(g))
+        return k_gpu_error;
+    if (on_cmd_thread(g)) {
+        g_gl.glFinish();
+        s_lock lock(&g->lock);
+        for (uint32_t i = 0; i < g->frames_in_flight; i++)
+            wait_fence(g, g->frames[i]);
+        return k_gpu_ok;
+    }
+    s_lock lock(&g->lock);
+    for (uint32_t i = 0; i < g->frames_in_flight; i++)
+        if (i != g->frame_slot || !g->recording)
+            wait_fence(g, g->frames[i]);
+    return k_gpu_ok;
+}
+
+gpu_result op_get_pipeline_cache(s_gpu_backend *, void *, size_t *size)
+{
+    *size = 0;
+    return k_gpu_ok;
+}
+
+uint32_t op_pipelines_created(const s_gpu_backend *gpu) { return self_of(gpu)->pipelines_created; }
+uint32_t op_frame_index(const s_gpu_backend *gpu) { return self_of(gpu)->frame_slot; }
+uint32_t op_view_epoch(const s_gpu_backend *gpu) { return self_of(gpu)->view_epoch; }
+
+void op_get_stats(const s_gpu_backend *, s_gpu_stats *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->gpu_frame_ms = -1.0f;
+}
+
+int op_rendering(const s_gpu_backend *gpu, uint32_t *out_width, uint32_t *out_height)
+{
+    const s_gles *g = self_of(gpu);
+    if (out_width != 0)
+        *out_width = g->rendering_width;
+    if (out_height != 0)
+        *out_height = g->rendering_height;
+    return g->rendering != 0;
+}
+
+int op_occlusion_active(const s_gpu_backend *gpu) { return self_of(gpu)->occlusion_active != 0; }
+void op_set_checkpoint_describe(s_gpu_backend *, gpu_checkpoint_describe_function, void *) {}
+
+// "Storage" images are the helper passes' destinations, which they render to: any color-renderable format.
+uint32_t op_format_storage(s_gpu_backend *gpu, uint32_t format)
+{
+    const s_gl_format f = gl_format(format, self_of(gpu)->norm16);
+    if (f.internal == 0 || f.cls == k_class_depth || is_bc(f.conversion) || f.conversion == k_convert_zero)
+        return 0;
+    switch (f.internal) {
+    case GL_RGBA8_SNORM: case GL_RG8_SNORM: case GL_R8_SNORM: case GL_RGB32F: case GL_RGB32UI: case GL_RGB32I:
+    case GL_RGBA16_SNORM_EXT: case GL_RG16_SNORM_EXT: case GL_R16_SNORM_EXT:
+        return 0; // not color-renderable in GLES
+    default: return 1;
+    }
+}
+
+uint32_t op_format_blendable_filterable(s_gpu_backend *gpu, uint32_t format)
+{
+    const s_gl_format f = gl_format(format, self_of(gpu)->norm16);
+    if (f.internal == 0 || f.cls != k_class_float)
+        return 0;
+    return f.type != GL_FLOAT; // 32-bit floats: neither (no OES_texture_float_linear / EXT_float_blend assumed)
+}
+
+// ---- operations: buffers ----
+
+void allocator_report(s_gles *g);
+
+s_gpu_buffer *op_buffer_create(s_gpu_backend *gpu, uint32_t size, uint32_t usage, uint32_t memory_usage)
+{
+    s_gles *g = self_of(gpu);
+    if (g->allocator_reports)
+        allocator_report(g);
+    if (!gl_enter(g))
+        return 0;
+    s_buffer *b = (s_buffer *)calloc(1, sizeof(s_buffer));
+    if (b == 0)
+        return 0;
+    b->size = size != 0 ? size : 4u;
+    b->usage = usage;
+    b->memory = memory_usage;
+    b->serial = __atomic_add_fetch(&g->object_serial, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g->buffer_bytes, (uint64_t)b->size, __ATOMIC_RELAXED);
+    g_gl.glGenBuffers(1, &b->name);
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, b->name);
+    while (g_gl.glGetError() != GL_NO_ERROR) {
+    }
+    if (memory_usage == k_gpu_memory_gpu) {
+        if (g->buffer_storage)
+            g_gl.glBufferStorageEXT(GL_COPY_WRITE_BUFFER, b->size, 0, GL_DYNAMIC_STORAGE_BIT_EXT | GL_MAP_READ_BIT);
+        else
+            g_gl.glBufferData(GL_COPY_WRITE_BUFFER, b->size, 0, GL_DYNAMIC_DRAW);
+    } else {
+        b->flush_explicit = memory_usage == k_gpu_memory_upload && g->experiment == k_experiment_noncoherent;
+        const GLbitfield access = (memory_usage == k_gpu_memory_upload ? GL_MAP_WRITE_BIT : GL_MAP_READ_BIT) |
+                                  GL_MAP_PERSISTENT_BIT_EXT | (b->flush_explicit ? 0u : GL_MAP_COHERENT_BIT_EXT);
+        g_gl.glBufferStorageEXT(GL_COPY_WRITE_BUFFER, b->size, 0,
+                                access | GL_DYNAMIC_STORAGE_BIT_EXT |
+                                    (memory_usage == k_gpu_memory_readback ? GL_CLIENT_STORAGE_BIT_EXT : 0));
+        b->mapped = (uint8_t *)g_gl.glMapBufferRange(GL_COPY_WRITE_BUFFER, 0, b->size,
+                                                     access | (b->flush_explicit ? GL_MAP_FLUSH_EXPLICIT_BIT : 0u));
+    }
+    const GLenum error = g_gl.glGetError();
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    if (error != GL_NO_ERROR || (memory_usage != k_gpu_memory_gpu && b->mapped == 0)) {
+        log_text("buffer of %u bytes (memory %u) failed: 0x%x\n", size, memory_usage, error);
+        destroy_buffer_now(g, b);
+        return 0;
+    }
+    sync_worker(g);
+    return (s_gpu_buffer *)b;
+}
+
+void op_buffer_destroy(s_gpu_backend *gpu, s_gpu_buffer *buffer)
+{
+    if (buffer == 0 || !gl_enter(self_of(gpu)))
+        return;
+    destroy_buffer_now(self_of(gpu), buffer_of(buffer));
+}
+
+void op_buffer_retire(s_gpu_backend *gpu, s_gpu_buffer *buffer)
+{
+    if (buffer != 0)
+        retire(self_of(gpu), buffer_of(buffer), 0, 0);
+}
+
+void *op_buffer_mapped(const s_gpu_backend *, const s_gpu_buffer *buffer)
+{
+    return buffer != 0 ? buffer_of(buffer)->mapped : 0;
+}
+
+void op_buffer_invalidate(s_gpu_backend *, s_gpu_buffer *) {} // coherent mappings
+
+gpu_result op_buffer_download(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t offset, void *data, uint32_t size)
+{
+    s_buffer *b = buffer_of(buffer);
+    if (b->mapped != 0) {
+        memcpy(data, b->mapped + offset, size);
+        return k_gpu_ok;
+    }
+    if (!gl_enter(self_of(gpu)))
+        return k_gpu_error;
+    g_gl.glBindBuffer(GL_COPY_READ_BUFFER, b->name);
+    const void *mapped = g_gl.glMapBufferRange(GL_COPY_READ_BUFFER, offset, size, GL_MAP_READ_BIT);
+    if (mapped != 0) {
+        memcpy(data, mapped, size);
+        g_gl.glUnmapBuffer(GL_COPY_READ_BUFFER);
+    }
+    g_gl.glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    return mapped != 0 ? k_gpu_ok : k_gpu_error;
+}
+
+gpu_result op_buffer_upload(s_gpu_backend *gpu, s_gpu_buffer *buffer, uint32_t offset, const void *data, uint32_t size)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "buffer upload (recording thread)");
+    s_buffer *b = buffer_of(buffer);
+    if (b->mapped != 0) {
+        memcpy(b->mapped + offset, data, size);
+        return k_gpu_ok;
+    }
+    if (!gl_enter(g))
+        return k_gpu_error;
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, b->name);
+    g_gl.glBufferSubData(GL_COPY_WRITE_BUFFER, offset, size, data);
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+    sync_worker(g);
+    return k_gpu_ok;
+}
+
+void op_buffer_device_address(const s_gpu_backend *, const s_gpu_buffer *, uint32_t *out_lo, uint32_t *out_hi)
+{
+    *out_lo = 0;
+    *out_hi = 0;
+}
+
+// ---- operations: images, samplers ----
+
+void view_swizzle(uint32_t swizzle, bool swap_rb, GLint out[4])
+{
+    static const GLint k_channel[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+    for (uint32_t c = 0; c < 4; c++) {
+        GLint v;
+        switch ((swizzle >> (8u * c)) & 0xffu) {
+        case k_gpu_swizzle_zero: v = GL_ZERO; break;
+        case k_gpu_swizzle_one: v = GL_ONE; break;
+        case k_gpu_swizzle_r: v = GL_RED; break;
+        case k_gpu_swizzle_g: v = GL_GREEN; break;
+        case k_gpu_swizzle_b: v = GL_BLUE; break;
+        case k_gpu_swizzle_a: v = GL_ALPHA; break;
+        default: v = k_channel[c]; break;
+        }
+        if (swap_rb && v == GL_RED)
+            v = GL_BLUE;
+        else if (swap_rb && v == GL_BLUE)
+            v = GL_RED;
+        out[c] = v;
+    }
+}
+
+void init_view(s_image *image, s_view *view, uint32_t swizzle)
+{
+    view->image = image;
+    view->target = image->target;
+    view_swizzle(swizzle, image->format.swap_rb != 0, view->swizzle);
+}
+
+// The image's GL storage from level `offset` of its description down (the levels above it are never stored: a texture
+// whose top level the game did not load, or above HALO3_GLES_TEXTURE_MAX). false when GL refuses it (logged).
+bool allocate_storage(s_gles *g, s_image *image, uint32_t offset)
+{
+    const s_gpu_image_desc &d = image->desc;
+    const s_gl_format &f = image->format;
+    if (offset >= d.mip_levels)
+        offset = d.mip_levels - 1u;
+    const GLsizei w = (GLsizei)(d.width >> offset != 0 ? d.width >> offset : 1u);
+    const GLsizei h = (GLsizei)(d.height >> offset != 0 ? d.height >> offset : 1u);
+    const GLsizei depth = (GLsizei)(d.depth >> offset != 0 ? d.depth >> offset : 1u);
+    const GLsizei levels = (GLsizei)(d.mip_levels - offset);
+    while (g_gl.glGetError() != GL_NO_ERROR) {
+    }
+    g_gl.glBindTexture(image->target, image->name);
+    if (image->target == GL_TEXTURE_3D)
+        g_gl.glTexStorage3D(GL_TEXTURE_3D, levels, f.internal, w, h, depth);
+    else if (image->target == GL_TEXTURE_2D_ARRAY)
+        g_gl.glTexStorage3D(GL_TEXTURE_2D_ARRAY, levels, f.internal, w, h, (GLsizei)d.array_layers);
+    else
+        g_gl.glTexStorage2D(image->target, levels, f.internal, w, h);
+    const GLenum error = g_gl.glGetError();
+    g_gl.glBindTexture(image->target, 0);
+    forget_active_texture(g);
+    if (error != GL_NO_ERROR) {
+        log_text("image %ux%ux%u %s (%u levels from %u, %u layers) failed: 0x%x\n", d.width, d.height, d.depth,
+                 gpu_format_name(d.format), d.mip_levels, offset, d.array_layers, error);
+        return false;
+    }
+    image->level_offset = offset;
+    image->allocated = 1;
+    for (uint32_t level = offset; level < d.mip_levels; level++) {
+        const uint64_t lw = d.width >> level != 0 ? d.width >> level : 1u, lh = d.height >> level != 0 ? d.height >> level : 1u;
+        const uint64_t z = image->target == GL_TEXTURE_3D ? (d.depth >> level != 0 ? d.depth >> level : 1u) : d.array_layers;
+        const uint64_t bytes = (f.block_bytes != 0 ? (lw + 3u) / 4u * ((lh + 3u) / 4u) * f.block_bytes : lw * lh * f.bytes) * z;
+        image->bytes += bytes;
+        if (level == 0)
+            image->level0_bytes = bytes;
+        if (is_bc(f.conversion))
+            image->bc_bytes += (lw + 3u) / 4u * ((lh + 3u) / 4u) * z * image->source_bytes;
+    }
+    return true;
+}
+
+// Storage for an image used before anything was uploaded (sampled, copied, rendered to): all its levels.
+bool ensure_storage(s_gles *g, s_image *image)
+{
+    return image->allocated || allocate_storage(g, image, 0);
+}
+
+s_gpu_image *op_image_create(s_gpu_backend *gpu, const s_gpu_image_desc *desc)
+{
+    s_gles *g = self_of(gpu);
+    const s_gl_format f = gl_format(desc->format, g->norm16, g->etc2);
+    if (f.internal == 0) {
+        log_text("image format %s has no GL format\n", gpu_format_name(desc->format));
+        return 0;
+    }
+    if (!gl_enter(g))
+        return 0;
+    s_image *image = (s_image *)calloc(1, sizeof(s_image));
+    if (image == 0)
+        return 0;
+    image->desc = *desc;
+    if (image->desc.depth == 0)
+        image->desc.depth = 1;
+    if (image->desc.mip_levels == 0)
+        image->desc.mip_levels = 1;
+    if (image->desc.array_layers == 0)
+        image->desc.array_layers = 1;
+    if (image->desc.usage == 0)
+        image->desc.usage = k_gpu_image_sampled | k_gpu_image_transfer_dst;
+    image->format = f;
+    uint32_t bw = 1, bh = 1, bytes = 0;
+    gpu_format_block_info(desc->format, &bw, &bh, &bytes);
+    image->source_bytes = bytes;
+    image->block_size = bw != 0 ? bw : 1u;
+    switch (desc->view_type) {
+    case k_gpu_view_3d: image->target = GL_TEXTURE_3D; break;
+    case k_gpu_view_cube: image->target = GL_TEXTURE_CUBE_MAP; break;
+    case k_gpu_view_2d_array: image->target = GL_TEXTURE_2D_ARRAY; break;
+    default: image->target = image->desc.array_layers > 1 ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D; break;
+    }
+    image->serial = __atomic_add_fetch(&g->object_serial, 1u, __ATOMIC_RELAXED);
+    g_gl.glGenTextures(1, &image->name);
+    // a texture (sampled, filled by uploads) gets its storage at its first upload, which says which levels it has
+    const bool texture = (image->desc.usage & ~(uint32_t)(k_gpu_image_sampled | k_gpu_image_transfer_dst)) == 0;
+    if (!texture && !allocate_storage(g, image, 0)) {
+        g_gl.glDeleteTextures(1, &image->name);
+        free(image);
+        return 0;
+    }
+    image->bound_swizzle[0] = GL_RED;
+    image->bound_swizzle[1] = GL_GREEN;
+    image->bound_swizzle[2] = GL_BLUE;
+    image->bound_swizzle[3] = GL_ALPHA;
+    init_view(image, &image->own, desc->swizzle);
+    init_view(image, &image->sampled, desc->swizzle);
+    init_view(image, &image->array, desc->swizzle);
+    {
+        s_lock lock(&g->lock);
+        image->next = g->images;
+        if (g->images != 0)
+            g->images->prev = image;
+        g->images = image;
+    }
+    sync_worker(g);
+    return (s_gpu_image *)image;
+}
+
+void op_image_destroy(s_gpu_backend *gpu, s_gpu_image *image)
+{
+    s_gles *g = self_of(gpu);
+    if (image == 0 || !gl_enter(g))
+        return;
+    s_lock lock(&g->lock);
+    g->view_epoch++;
+    destroy_image_now(g, image_of(image));
+}
+
+void op_image_retire(s_gpu_backend *gpu, s_gpu_image *image)
+{
+    s_gles *g = self_of(gpu);
+    if (image == 0)
+        return;
+    {
+        s_lock lock(&g->lock);
+        g->view_epoch++;
+    }
+    retire(g, 0, image_of(image), 0);
+}
+
+void op_image_get_desc(const s_gpu_backend *, const s_gpu_image *image, s_gpu_image_desc *out)
+{
+    *out = image_of(image)->desc;
+}
+
+gpu_view op_image_view(const s_gpu_backend *, const s_gpu_image *image)
+{
+    return (gpu_view)&image_of(image)->own;
+}
+
+gpu_view op_image_sampled_view(const s_gpu_backend *, const s_gpu_image *image)
+{
+    return (gpu_view)&image_of(image)->sampled;
+}
+
+gpu_view op_image_array_view(s_gpu_backend *, s_gpu_image *image)
+{
+    s_image *i = image_of(image);
+    if (i->target == GL_TEXTURE_2D)
+        LOG_ONCE("a 2D image sampled as a 2D array (tfetch3D of a stacked texture) is not drawn yet\n");
+    return (gpu_view)&i->array;
+}
+
+gpu_view op_image_swizzled_view(s_gpu_backend *, s_gpu_image *image, uint32_t swizzle)
+{
+    s_image *i = image_of(image);
+    if (!i->has_swizzled) {
+        init_view(i, &i->swizzled, swizzle);
+        i->has_swizzled = 1;
+    }
+    return (gpu_view)&i->swizzled;
+}
+
+// One w x h slice of the bound texture: a layer (a face of a cube) or a depth slice of a 3D texture.
+void upload_slice(const s_image *image, uint32_t level, uint32_t slice, uint32_t width, uint32_t height,
+                  const void *pixels)
+{
+    const s_gl_format &f = image->format;
+    const GLsizei w = (GLsizei)width, h = (GLsizei)height;
+    if (f.block_bytes != 0) {
+        const GLsizei size = (GLsizei)(((width + 3u) / 4u) * ((height + 3u) / 4u) * f.block_bytes);
+        if (image->target == GL_TEXTURE_2D || image->target == GL_TEXTURE_CUBE_MAP)
+            g_gl.glCompressedTexSubImage2D(image->target == GL_TEXTURE_2D ? GL_TEXTURE_2D : GL_TEXTURE_CUBE_MAP_POSITIVE_X + slice,
+                                           (GLint)level, 0, 0, w, h, f.internal, size, pixels);
+        else
+            g_gl.glCompressedTexSubImage3D(image->target, (GLint)level, 0, 0, (GLint)slice, w, h, 1, f.internal, size,
+                                           pixels);
+        return;
+    }
+    switch (image->target) {
+    case GL_TEXTURE_2D:
+        g_gl.glTexSubImage2D(GL_TEXTURE_2D, (GLint)level, 0, 0, w, h, f.format, f.type, pixels);
+        break;
+    case GL_TEXTURE_CUBE_MAP:
+        g_gl.glTexSubImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X + slice, (GLint)level, 0, 0, w, h, f.format, f.type, pixels);
+        break;
+    default:
+        g_gl.glTexSubImage3D(image->target, (GLint)level, 0, 0, (GLint)slice, w, h, 1, f.format, f.type, pixels);
+        break;
+    }
+}
+
+// Whether any BC1 block of the level uses its transparent texel (c0 <= c1 and index 3).
+bool bc1_has_alpha(const uint8_t *blocks, uint32_t row_pitch, uint32_t columns, uint32_t rows)
+{
+    for (uint32_t y = 0; y < rows; y++)
+        for (uint32_t x = 0; x < columns; x++) {
+            const uint8_t *b = blocks + (size_t)y * row_pitch + 8u * x;
+            if ((b[0] | b[1] << 8) > (b[2] | b[3] << 8))
+                continue;
+            const uint32_t index = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+            for (uint32_t i = 0; i < 16; i++)
+                if (((index >> (2 * i)) & 3u) == 3u)
+                    return true;
+        }
+    return false;
+}
+
+gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image_handle, const s_gpu_image_region *regions,
+                           uint32_t region_count, const void *data, uint32_t size)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "texture upload (recording thread)");
+    if (g->allocator_reports) {
+        allocator_report(g);
+        __atomic_add_fetch(&g->upload_bytes, (uint64_t)size, __ATOMIC_RELAXED);
+    }
+    s_image *image = image_of(image_handle);
+    if (!gl_enter(g))
+        return k_gpu_error;
+    if (image->source_bytes == 0) {
+        log_text("%s images take no uploads\n", gpu_format_name(image->desc.format));
+        return k_gpu_error;
+    }
+    const uint32_t block = image->block_size;
+    if (!image->allocated) {
+        // a texture's first upload: GL level 0 is its finest uploaded level, or the first within the size cap
+        uint32_t offset = 31;
+        for (uint32_t i = 0; i < region_count; i++)
+            if (regions[i].mip_level < offset)
+                offset = regions[i].mip_level;
+        const s_gpu_image_desc &d = image->desc;
+        while (g->texture_max != 0 && offset + 1u < d.mip_levels &&
+               ((d.width >> offset) > g->texture_max || (d.height >> offset) > g->texture_max))
+            offset++;
+        // opaque BC1 (no block uses its transparent texel) as RGB565: half of RGBA8
+        if (image->format.conversion == k_convert_bc1 && image->format.internal == GL_RGBA8 && (g->bc1_565 || g->etc2)) {
+            bool alpha = false;
+            for (uint32_t i = 0; i < region_count && !alpha; i++) {
+                const s_gpu_image_region &r = regions[i];
+                const uint32_t columns = (r.width + 3u) / 4u, rows = (r.height + 3u) / 4u;
+                const uint32_t row_pitch = r.row_pitch != 0 ? r.row_pitch : columns * 8u;
+                const uint32_t slices = r.layer_count != 0 ? r.layer_count : 1u;
+                const uint32_t slice_pitch = r.slice_pitch != 0 ? r.slice_pitch : row_pitch * rows;
+                if ((uint64_t)r.offset + (uint64_t)slice_pitch * slices > size)
+                    break;
+                for (uint32_t z = 0; z < slices && !alpha; z++)
+                    alpha = bc1_has_alpha((const uint8_t *)data + r.offset + (size_t)slice_pitch * z, row_pitch, columns,
+                                          rows);
+            }
+            if (!alpha && g->etc2)
+                image->format = etc_format(GL_COMPRESSED_RGB8_ETC2, 8, 1);
+            else if (!alpha)
+                image->format = make_format(GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2, k_class_float,
+                                            k_convert_bc1_565);
+        }
+        if (!allocate_storage(g, image, offset))
+            return k_gpu_error;
+    }
+    const s_gl_format &f = image->format;
+    g_gl.glBindTexture(image->target, image->name);
+    gpu_result result = k_gpu_ok;
+    for (uint32_t i = 0; i < region_count; i++) {
+        const s_gpu_image_region &r = regions[i];
+        if (r.mip_level < image->level_offset)
+            continue; // above the stored levels
+        const uint32_t level = r.mip_level - image->level_offset;
+        const uint32_t slices = image->target == GL_TEXTURE_3D ? (r.depth != 0 ? r.depth : 1u)
+                                                               : (r.layer_count != 0 ? r.layer_count : 1u);
+        const uint32_t first_slice = image->target == GL_TEXTURE_3D ? 0u : r.base_layer;
+        const uint32_t block_columns = (r.width + block - 1u) / block;
+        const uint32_t block_rows = (r.height + block - 1u) / block;
+        const uint32_t row_pitch = r.row_pitch != 0 ? r.row_pitch : block_columns * image->source_bytes;
+        const uint32_t slice_pitch = r.slice_pitch != 0 ? r.slice_pitch : row_pitch * block_rows;
+        if ((uint64_t)r.offset + (uint64_t)slice_pitch * (slices - 1u) + (uint64_t)row_pitch * (block_rows - 1u) +
+                (uint64_t)block_columns * image->source_bytes > size) {
+            LOG_ONCE("image upload region %u runs past the data: %s %ux%u level %u, %u slices, offset %u, row pitch %u, "
+                     "slice pitch %u, %u bytes\n", i, gpu_format_name(image->desc.format), r.width, r.height,
+                     r.mip_level, slices, r.offset, row_pitch, slice_pitch, size);
+            result = k_gpu_error;
+            continue;
+        }
+        const uint8_t *source = (const uint8_t *)data + r.offset;
+        if (f.conversion == k_convert_none) {
+            g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row_pitch / image->source_bytes));
+            for (uint32_t s = 0; s < slices; s++)
+                upload_slice(image, level, first_slice + s, r.width, r.height, source + (size_t)slice_pitch * s);
+            g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            image->uploaded_levels |= 1u << (r.mip_level & 31u);
+            continue;
+        }
+        uint8_t *converted = scratch(converted_size(f, r.width, r.height));
+        if (converted == 0) {
+            result = k_gpu_out_of_memory;
+            continue;
+        }
+        for (uint32_t s = 0; s < slices; s++) {
+            convert_slice(f, image->source_bytes, source + (size_t)slice_pitch * s, row_pitch, r.width, r.height,
+                          converted);
+            upload_slice(image, level, first_slice + s, r.width, r.height, converted);
+        }
+        image->uploaded_levels |= 1u << (r.mip_level & 31u);
+    }
+    scratch_done();
+    g_gl.glBindTexture(image->target, 0);
+    forget_active_texture(g);
+    sync_worker(g);
+    return result;
+}
+
+GLuint make_sampler(s_gles *g, const s_gpu_sampler_desc *desc, uint32_t shift)
+{
+    GLuint s = 0;
+    g_gl.glGenSamplers(1, &s);
+    const bool linear_min = desc->min_filter == k_gpu_filter_linear, linear_mip = desc->mipmap_mode == k_gpu_filter_linear;
+    const GLint min = linear_min ? (linear_mip ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR_MIPMAP_NEAREST)
+                                 : (linear_mip ? GL_NEAREST_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_NEAREST);
+    g_gl.glSamplerParameteri(s, GL_TEXTURE_MIN_FILTER, min);
+    g_gl.glSamplerParameteri(s, GL_TEXTURE_MAG_FILTER, desc->mag_filter == k_gpu_filter_linear ? GL_LINEAR : GL_NEAREST);
+    g_gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_S, gl_address(desc->address_u));
+    g_gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_T, gl_address(desc->address_v));
+    g_gl.glSamplerParameteri(s, GL_TEXTURE_WRAP_R, gl_address(desc->address_w));
+    const float min_lod = desc->min_lod - (float)shift, max_lod = desc->max_lod - (float)shift;
+    g_gl.glSamplerParameterf(s, GL_TEXTURE_MIN_LOD, min_lod > 0.0f ? min_lod : 0.0f);
+    g_gl.glSamplerParameterf(s, GL_TEXTURE_MAX_LOD, max_lod > 0.0f ? max_lod : 0.0f);
+    if (g->anisotropy && desc->max_anisotropy > 1.0f)
+        g_gl.glSamplerParameterf(s, GL_TEXTURE_MAX_ANISOTROPY_EXT,
+                                 desc->max_anisotropy < g->max_anisotropy ? desc->max_anisotropy : g->max_anisotropy);
+    if (desc->compare_enable) {
+        g_gl.glSamplerParameteri(s, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+        g_gl.glSamplerParameteri(s, GL_TEXTURE_COMPARE_FUNC, (GLint)gl_compare(desc->compare_op));
+    }
+    if (desc->border_color != k_gpu_border_transparent_black) {
+        const float white = desc->border_color == k_gpu_border_opaque_white ? 1.0f : 0.0f;
+        const float color[4] = { white, white, white, 1.0f };
+        g_gl.glSamplerParameterfv(s, GL_TEXTURE_BORDER_COLOR, color);
+    }
+    // mip_lod_bias: GLES has no sampler LOD bias (the shaders apply the fetch constant's bias themselves)
+    return s;
+}
+
+gpu_sampler op_sampler_create(s_gpu_backend *gpu, const s_gpu_sampler_desc *desc)
+{
+    s_gles *g = self_of(gpu);
+    if (!gl_enter(g))
+        return GPU_NULL_HANDLE;
+    s_sampler *sampler = (s_sampler *)calloc(1, sizeof(s_sampler));
+    if (sampler == 0)
+        return GPU_NULL_HANDLE;
+    sampler->desc = *desc;
+    sampler->name = make_sampler(g, desc, 0);
+    sync_worker(g);
+    return (gpu_sampler)sampler;
+}
+
+// The GL sampler for a texture stored from description level `shift` (recording thread).
+GLuint sampler_name(s_gles *g, const s_sampler *sampler, uint32_t shift)
+{
+    if (sampler == 0)
+        return 0;
+    if (shift == 0 || shift > k_sampler_shifts)
+        return sampler->name;
+    GLuint &name = ((s_sampler *)sampler)->shifted[shift - 1u];
+    if (name == 0)
+        name = make_sampler(g, &sampler->desc, shift);
+    return name;
+}
+
+void op_sampler_destroy(s_gpu_backend *gpu, gpu_sampler handle)
+{
+    s_sampler *sampler = (s_sampler *)handle;
+    if (sampler == 0 || !gl_enter(self_of(gpu)))
+        return;
+    g_gl.glDeleteSamplers(1, &sampler->name);
+    for (GLuint &name : sampler->shifted)
+        if (name != 0)
+            g_gl.glDeleteSamplers(1, &name);
+    free(sampler);
+    __atomic_add_fetch(&self_of(gpu)->sampler_epoch, 1u, __ATOMIC_RELAXED);
+}
+
+// ---- shaders and programs ----
+
+// A version 5 module: its GLSL ES text and record (a SPIR-V pack under HALO3_GLES_SPIRV: none, and the draws of its
+// pipelines are skipped).
+bool parse_module(s_gles *g, s_shader_pack *pack, uint32_t module_index, s_shader *shader)
+{
+    if (g->spirv_test)
+        return true;
+    const s_shader_pack_file_glsl_module *record = 0;
+    const s_shader_pack_file_glsl_unit *units = 0;
+    if (!shader_pack_glsl_module(pack, module_index, &record, &units)) {
+        log_text("pack module %u has no GLSL record (not a version 5 pack)\n", module_index);
+        return false;
+    }
+    shader->pack = pack;
+    shader->record = *record;
+    shader->units = units;
+    return true;
+}
+
+gpu_shader op_pack_shader_module(s_gpu_backend *, s_shader_pack *, uint32_t, const char **out_entry_point)
+{
+    LOG_ONCE("version 2 shader packs are not drawn with GLES\n");
+    if (out_entry_point != 0)
+        *out_entry_point = "main";
+    return GPU_NULL_HANDLE;
+}
+
+void open_program_list(s_gles *g, s_shader_pack *pack);
+void warm_programs(s_gles *g, s_shader_pack *pack);
+
+gpu_shader op_pack_xenos_module(s_gpu_backend *gpu, s_shader_pack *pack, uint32_t module_index)
+{
+    s_gles *g = self_of(gpu);
+    if (g->modules == 0) {
+        g->module_count = shader_pack_module_count(pack);
+        g->modules = (s_shader **)calloc(g->module_count != 0 ? g->module_count : 1u, sizeof(s_shader *));
+        if (g->modules == 0)
+            return GPU_NULL_HANDLE;
+        open_program_list(g, pack);
+        warm_programs(g, pack);
+    }
+    if (module_index >= g->module_count)
+        return GPU_NULL_HANDLE;
+    if (g->modules[module_index] != 0)
+        return (gpu_shader)g->modules[module_index];
+    s_shader *shader = (s_shader *)calloc(1, sizeof(s_shader));
+    if (shader == 0)
+        return GPU_NULL_HANDLE;
+    shader->module_index = module_index;
+    if (!parse_module(g, pack, module_index, shader)) {
+        free(shader);
+        return GPU_NULL_HANDLE;
+    }
+    g->modules[module_index] = shader;
+    return (gpu_shader)shader;
+}
+
+void free_program(s_program *program)
+{
+    if (program->name != 0)
+        g_gl.glDeleteProgram(program->name);
+    free(program->spec);
+    free(program);
+}
+
+void op_pack_release(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    s_lock lock(&g->lock);
+    for (uint32_t i = 0; i < g->module_count; i++)
+        free(g->modules[i]);
+    free(g->modules);
+    g->modules = 0;
+    g->module_count = 0;
+    // programs stay: pipelines made from them may outlive the pack (their shaders are not read again)
+}
+
+s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *, s_shader_pack *, uint32_t, uint32_t,
+                                          const s_xenos_vertex_declaration *, const s_gpu_graphics_state *)
+{
+    return 0;
+}
+
+s_gpu_pipeline *op_pack_compute_pipeline(s_gpu_backend *, s_shader_pack *, uint32_t) { return 0; }
+
+int op_xenos_layout(s_gpu_backend *, s_shader_pack *, s_gpu_xenos_layout *out)
+{
+    out->layout = (gpu_pipeline_layout)k_pipeline_layout_xenos;
+    out->constants = (gpu_bind_layout)k_layout_constants;
+    out->textures = (gpu_bind_layout)k_layout_textures;
+    return 1;
+}
+
+// Text appended to without overflow (the defines a program's shaders are compiled with).
+struct s_text {
+    char data[16384];
+    size_t size;
+    void add(const char *format, ...)
+    {
+        if (size >= sizeof(data) - 1)
+            return;
+        va_list arguments;
+        va_start(arguments, format);
+        const int n = vsnprintf(data + size, sizeof(data) - size, format, arguments);
+        va_end(arguments);
+        if (n > 0)
+            size = size + (size_t)n < sizeof(data) - 1 ? size + (size_t)n : sizeof(data) - 1;
+    }
+};
+
+// One stage of a program: the module's text with `defines` after its #version line.
+// The module's text is decompressed for the call and freed again (the pack's cache of it would hold 144 MB).
+// A shader of the backend's own text (no compile check: the link reports it).
+GLuint compile_text(GLenum type, const char *text)
+{
+    const GLuint shader = g_gl.glCreateShader(type);
+    g_gl.glShaderSource(shader, 1, &text, 0);
+    g_gl.glCompileShader(shader);
+    return shader;
+}
+
+GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defines)
+{
+    pthread_mutex_lock(&g->pack_lock);
+    const char *text = (const char *)shader_pack_module_code(shader->pack, shader->module_index, 0);
+    const char *body = text != 0 ? strchr(text, '\n') : 0;
+    if (text == 0 || strncmp(text, "#version", 8) != 0 || body == 0) {
+        log_text("module %u: %s\n", shader->module_index, text == 0 ? shader_pack_last_error() : "no #version line");
+        if (text != 0)
+            shader_pack_module_release(shader->pack, shader->module_index);
+        pthread_mutex_unlock(&g->pack_lock);
+        return 0;
+    }
+    body++;
+    // HALO3_GLES_EXPERIMENT=mediump (XE_EXPERIMENT_MEDIUMP): main's temporaries at mediump (blocks, inputs and helpers
+    // stay highp: blocks shared with the vertex stage must match): what the Mali's register pressure (half the
+    // fragment shaders spill) costs; texture coordinates lose precision
+    // XE_NAN_GUARD (programs without the zero rule): main becomes a function, the new main writes its color outputs
+    // with NaN as 0. Without the zero rule 0 * inf is NaN, and at mediump small values flush to 0 (a 1/x of one is
+    // inf): on the Mali a fixed band of NaN pixels at the top and left reached the bloom chain and covered the screen
+    // edges with garbage.
+    const bool mediump = type == GL_FRAGMENT_SHADER && g->experiment == k_experiment_mediump;
+    const bool guard = type == GL_FRAGMENT_SHADER && defines != 0 && strstr(defines, "XE_NAN_GUARD") != 0;
+    const char *main_at = mediump || guard ? strstr(body, "\nvoid main()") : 0;
+    char epilogue[512] = "";
+    if (main_at != 0 && guard) {
+        size_t n = (size_t)snprintf(epilogue, sizeof(epilogue), "\n#undef main\nvoid main() {\n\txe_main_body();\n");
+        for (uint32_t c = 0; c < 4 && n < sizeof(epilogue); c++) {
+            char declared[48];
+            snprintf(declared, sizeof(declared), " vec4 xe_color_%u;", c);
+            if (strstr(body, declared) != 0)
+                n += (size_t)snprintf(epilogue + n, sizeof(epilogue) - n,
+                                      "\txe_color_%u = mix(xe_color_%u, vec4(0.0), isnan(xe_color_%u));\n", c, c, c);
+        }
+        if (n < sizeof(epilogue))
+            snprintf(epilogue + n, sizeof(epilogue) - n, "}\n");
+    }
+    const char *before_main = mediump && guard ? "\nprecision mediump float;\n#define main xe_main_body"
+                              : mediump        ? "\nprecision mediump float;"
+                                               : "\n#define main xe_main_body";
+    GLint lengths[6] = { (GLint)(body - text), -1, -1, -1, -1, -1 };
+    const char *parts[6] = { text, defines, body, "", "", "" };
+    GLsizei count = 3;
+    if (main_at != 0) {
+        lengths[2] = (GLint)(main_at - body);
+        parts[3] = before_main;
+        parts[4] = main_at;
+        parts[5] = epilogue;
+        count = 6;
+    }
+    const GLuint s = g_gl.glCreateShader(type);
+    g_gl.glShaderSource(s, count, parts, lengths); // GL copies the text
+    shader_pack_module_release(shader->pack, shader->module_index);
+    pthread_mutex_unlock(&g->pack_lock);
+    g_gl.glCompileShader(s);
+    GLint ok = 0;
+    g_gl.glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048] = {};
+        g_gl.glGetShaderInfoLog(s, sizeof(log) - 1, 0, log);
+        log_text("module %u does not compile: %s\n", shader->module_index, log);
+        g_gl.glDeleteShader(s);
+        return 0;
+    }
+    return s;
+}
+
+GLenum unit_target(uint32_t kind)
+{
+    switch (kind) {
+    case k_shader_pack_glsl_unit_3d: return GL_TEXTURE_3D;
+    case k_shader_pack_glsl_unit_cube: return GL_TEXTURE_CUBE_MAP;
+    case k_shader_pack_glsl_unit_stacked: return GL_TEXTURE_2D_ARRAY;
+    default: return GL_TEXTURE_2D;
+    }
+}
+
+// A module's units into the program's tables; vertex stages' texture units go after the fragment stage's.
+void add_units(s_program *p, const s_shader *shader, bool vertex_stage, s_text *defines)
+{
+    static const uint16_t k_image_base[4] = { XE_BINDING_TEX_2D, XE_BINDING_TEX_3D, XE_BINDING_TEX_CUBE,
+                                              XE_BINDING_TEX_STACKED };
+    for (uint32_t i = 0; i < shader->record.unit_count; i++) {
+        const s_shader_pack_file_glsl_unit &u = shader->units[i];
+        const uint32_t unit = vertex_stage && u.kind != k_shader_pack_glsl_unit_storage_vertex_buffer
+                                  ? k_vs_unit_base + u.unit : u.unit;
+        if (vertex_stage && u.kind != k_shader_pack_glsl_unit_storage_vertex_buffer)
+            defines->add("#define XE_VS_UNIT_%u %u\n", u.unit, unit);
+        if (u.kind <= k_shader_pack_glsl_unit_stacked) {
+            if (p->unit_count < k_units) {
+                s_unit_binding &b = p->units[p->unit_count++];
+                b.image_binding = (uint16_t)(k_image_base[u.kind] + u.fetch);
+                b.sampler_binding = (uint16_t)(XE_BINDING_SAMPLER + XE_SAMPLER_VARIANT_STRIDE * u.variant + u.fetch);
+                b.target = unit_target(u.kind);
+                b.unit = (uint8_t)unit;
+            }
+        } else if (p->buffer_count < k_buffer_elements) {
+            s_buffer_binding_element &b = p->buffers[p->buffer_count++];
+            b.unit = (uint8_t)unit;
+            b.element = u.fetch;
+            b.storage = u.kind == k_shader_pack_glsl_unit_storage_vertex_buffer;
+        }
+    }
+}
+
+// The rectangle-list geometry shader, made here for the interface slots `connected` (with the program's defines): the
+// Xenos rectangle is three corners of a parallelogram, the fourth is a - c + b with c the corner opposite the longest
+// edge. The pack's own (one per vertex shader output set) indexes gl_in[] with that corner's computed index, and Mesa
+// (llvmpipe) miscompiles any index computed from the edges, into gl_in[] or into local arrays alike: nothing is drawn.
+// This one picks the corners with selects.
+GLuint rect_list_gs(const char *defines, uint32_t connected)
+{
+    s_text *text = (s_text *)calloc(1, sizeof(s_text));
+    if (text == 0)
+        return 0;
+    text->add("#version 320 es\n%sprecision highp float;\nprecision highp int;\n"
+              "layout(triangles) in;\nlayout(triangle_strip, max_vertices = 4) out;\n", defines);
+    for (uint32_t n = 0; n < 32; n++)
+        if (connected & (1u << n))
+            text->add("layout(location = XE_LOC_L%u) in highp vec4 xe_in_l%u[];\n"
+                      "layout(location = XE_LOC_L%u) out highp vec4 xe_l%u;\n", n, n, n, n);
+    // the corner (c) and the two after it (a, b) picked by selects, never by a computed index
+    text->add("void main() {\n"
+              "    vec4 p0 = gl_in[0].gl_Position, p1 = gl_in[1].gl_Position, p2 = gl_in[2].gl_Position;\n"
+              "    vec2 d0 = p2.xy - p1.xy, d1 = p0.xy - p2.xy, d2 = p1.xy - p0.xy;\n"
+              "    float e0 = dot(d0, d0), e1 = dot(d1, d1), e2 = dot(d2, d2);\n"
+              "    bool s0 = e0 > e1 && e0 > e2, s1 = !s0 && e1 > e2;\n"
+              "    vec4 pc = s0 ? p0 : (s1 ? p1 : p2), pa = s0 ? p1 : (s1 ? p2 : p0), pb = s0 ? p2 : (s1 ? p0 : p1);\n");
+    for (uint32_t n = 0; n < 32; n++)
+        if (connected & (1u << n))
+            text->add("    vec4 c%u = s0 ? xe_in_l%u[0] : (s1 ? xe_in_l%u[1] : xe_in_l%u[2]);\n"
+                      "    vec4 a%u = s0 ? xe_in_l%u[1] : (s1 ? xe_in_l%u[2] : xe_in_l%u[0]);\n"
+                      "    vec4 b%u = s0 ? xe_in_l%u[2] : (s1 ? xe_in_l%u[0] : xe_in_l%u[1]);\n",
+                      n, n, n, n, n, n, n, n, n, n, n, n);
+    static const char *const k_corner[4] = { "c", "a", "b", 0 };
+    for (uint32_t v = 0; v < 4; v++) {
+        if (v < 3)
+            text->add("    gl_Position = p%s;\n", k_corner[v]);
+        else
+            text->add("    gl_Position = pa - pc + pb;\n");
+        for (uint32_t n = 0; n < 32; n++)
+            if (connected & (1u << n)) {
+                if (v < 3)
+                    text->add("    xe_l%u = %s%u;\n", n, k_corner[v], n);
+                else
+                    text->add("    xe_l%u = a%u - c%u + b%u;\n", n, n, n, n);
+            }
+        text->add("    EmitVertex();\n");
+    }
+    text->add("}\n");
+    text->data[text->size] = '\0';
+    const char *source = text->data;
+    const GLuint shader = g_gl.glCreateShader(GL_GEOMETRY_SHADER);
+    g_gl.glShaderSource(shader, 1, &source, 0);
+    g_gl.glCompileShader(shader);
+    GLint ok = 0;
+    g_gl.glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[1024] = {};
+        g_gl.glGetShaderInfoLog(shader, sizeof(log) - 1, 0, log);
+        log_text("the rectangle-list geometry shader does not compile: %s\n", log);
+        g_gl.glDeleteShader(shader);
+        free(text);
+        return 0;
+    }
+    free(text);
+    return shader;
+}
+
+// The process's resident memory (MB), from /proc/self/statm.
+uint32_t rss_mb()
+{
+    FILE *f = fopen("/proc/self/statm", "r");
+    unsigned long size = 0, resident = 0;
+    if (f != 0) {
+        if (fscanf(f, "%lu %lu", &size, &resident) != 2)
+            resident = 0;
+        fclose(f);
+    }
+    return (uint32_t)(resident * 4096ul >> 20);
+}
+
+// ---- the program binary cache ----
+// Linked programs are saved as the driver's binaries (OES_get_program_binary) in HALO3_GLES_PROGRAM_CACHE, else
+// <HALO3_DATA>/gles_programs, one file per program named by a hash of everything that makes it (the driver, the pack's
+// tables, the modules, the defines, this backend's shader choices); a later run loads the binary instead of compiling,
+// which on the Mali takes seconds for the larger shaders. A binary the driver refuses is compiled again.
+const uint32_t k_binary_magic = 0x42504c47u; // "GLPB"
+
+uint64_t fnv64(uint64_t hash, const void *data, size_t size)
+{
+    const uint8_t *bytes = (const uint8_t *)data;
+    for (size_t i = 0; i < size; i++)
+        hash = (hash ^ bytes[i]) * 0x100000001b3ull;
+    return hash;
+}
+
+uint64_t program_key(const s_gles *g, const s_program *p, const char *defines)
+{
+    uint64_t h = fnv64(0xcbf29ce484222325ull, "gles-program-1", 14);
+    h = fnv64(h, g->driver, strlen(g->driver));
+    const s_shader *const stages[4] = { p->vertex, p->geometry, p->fragment, p->compute };
+    for (const s_shader *s : stages) {
+        const uint32_t words[2] = { s != 0 ? s->module_index : 0xffffffffu,
+                                    s != 0 && s->pack != 0 ? shader_pack_table_crc(s->pack) : 0u };
+        h = fnv64(h, words, sizeof(words));
+    }
+    static const uint8_t k_reserved[2] = {}; // (two shader-choice bytes the first caches were keyed with)
+    h = fnv64(h, k_reserved, sizeof(k_reserved));
+    return fnv64(h, defines, strlen(defines));
+}
+
+bool load_binary(GLuint program, const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (f == 0)
+        return false;
+    uint32_t header[3] = {};
+    void *data = 0;
+    bool ok = fread(header, sizeof(header), 1, f) == 1 && header[0] == k_binary_magic && header[2] != 0 &&
+              header[2] < (64u << 20) && (data = malloc(header[2])) != 0 && fread(data, header[2], 1, f) == 1;
+    fclose(f);
+    if (ok) {
+        g_gl.glProgramBinary(program, header[1], data, (GLsizei)header[2]);
+        GLint linked = 0;
+        g_gl.glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        ok = linked != 0;
+    }
+    free(data);
+    return ok;
+}
+
+void save_binary(GLuint program, const char *path)
+{
+    GLint length = 0;
+    g_gl.glGetProgramiv(program, GL_PROGRAM_BINARY_LENGTH, &length);
+    if (length <= 0)
+        return;
+    void *data = malloc((size_t)length);
+    if (data == 0)
+        return;
+    GLsizei got = 0;
+    GLenum format = 0;
+    g_gl.glGetProgramBinary(program, length, &got, &format, data);
+    char temporary[600];
+    snprintf(temporary, sizeof(temporary), "%s.%ld", path, (long)gettid());
+    FILE *f = got > 0 ? fopen(temporary, "wb") : 0;
+    if (f != 0) {
+        const uint32_t header[3] = { k_binary_magic, format, (uint32_t)got };
+        const bool written = fwrite(header, sizeof(header), 1, f) == 1 && fwrite(data, (size_t)got, 1, f) == 1;
+        fclose(f);
+        if (!written || rename(temporary, path) != 0)
+            remove(temporary);
+    }
+    free(data);
+}
+
+// The vertex elements' description as constants (s_vspec; the macros of patch_gles_shaders.py's vertex fetch block)
+void add_vertex_spec(s_text *defines, const s_vspec &spec)
+{
+    defines->add("#define XE_VE_ELEMENT(k) xe_ve_element[k]\n#define XE_VE_UNPACK(k) xe_ve_unpack[k]\n"
+                 "#define XE_VE_DENOM(k) xe_ve_denom[k]\n#define XE_VE_STREAM_W(k, w) xe_ve_stream_w[k]\n");
+    static const char *const k_names[3] = { "const highp uvec4 xe_ve_element[32] = uvec4[32](",
+                                            "const highp uvec4 xe_ve_unpack[32] = uvec4[32](",
+                                            "const highp vec4 xe_ve_denom[32] = vec4[32](" };
+    for (uint32_t part = 0; part < 3; part++) {
+        defines->add("%s", k_names[part]);
+        for (uint32_t k = 0; k < 32; k++) {
+            const uint32_t *w = spec.words[k] + 4 * part;
+            const char *const comma = k < 31 ? ", " : ");\n";
+            if ((spec.mask & (1u << k)) == 0)
+                defines->add(part == 2 ? "vec4(0.0)%s" : "uvec4(0u)%s", comma);
+            else if (part == 2)
+                defines->add("uintBitsToFloat(uvec4(0x%xu, 0x%xu, 0x%xu, 0x%xu))%s", w[0], w[1], w[2], w[3], comma);
+            else
+                defines->add("uvec4(0x%xu, 0x%xu, 0x%xu, 0x%xu)%s", w[0], w[1], w[2], w[3], comma);
+        }
+    }
+    defines->add("const highp uint xe_ve_stream_w[32] = uint[32](");
+    for (uint32_t k = 0; k < 32; k++)
+        defines->add("0x%xu%s", (spec.mask & (1u << k)) != 0 ? spec.words[k][12] : 0u, k < 31 ? ", " : ");\n");
+}
+
+// The defines that link p's stages (and so p's unit, buffer and attribute bindings). NULL: out of memory.
+s_text *program_defines(const s_gles *g, s_program *p)
+{
+    s_shader *const vertex = p->vertex, *const fragment = p->fragment, *const compute = p->compute;
+    s_text *defines = (s_text *)calloc(1, sizeof(s_text));
+    if (defines == 0)
+        return 0;
+    defines->add("#define XE_LINKED 1\n");
+    if (p->variant == k_variant_opaque)
+        defines->add("#define XE_ALPHA_TEST 0\n");
+    // materials: IEEE multiplies for programs whose fragment shader is a material template's (zero_off_modules), the
+    // min form for the rest (post-processing, where a NaN spreads)
+    const bool material = p->fragment != 0 && p->fragment->module_index < k_zero_off_bits &&
+                          (g->zero_off_modules[p->fragment->module_index >> 3] >> (p->fragment->module_index & 7) & 1u);
+    if (g->zero_rule == k_zero_rule_off || (g->zero_rule == k_zero_rule_materials && material)) {
+        defines->add("#define XE_ZERO_RULE_OFF 1\n");
+        if (fragment != 0)
+            defines->add("#define XE_NAN_GUARD 1\n"); // compile(): the color outputs' NaNs become 0
+    } else if (g->zero_rule == k_zero_rule_min || g->zero_rule == k_zero_rule_materials)
+        defines->add("#define XE_ZERO_RULE_MIN 1\n");
+    // (the experiments that change programs get their own cache entries)
+    if (g->experiment == k_experiment_flatfs)
+        defines->add("#define XE_EXPERIMENT_FLATFS 1\n");
+    if (g->experiment == k_experiment_mediump)
+        defines->add("#define XE_EXPERIMENT_MEDIUMP 1\n");
+    if (p->spec != 0)
+        add_vertex_spec(defines, *p->spec);
+    if (compute != 0) {
+        add_units(p, compute, false, defines);
+        p->memexport = (compute->record.flags & k_shader_pack_glsl_memexport) != 0;
+    } else {
+        // the interface: the slots the vertex shader writes and the fragment shader reads, packed densely
+        const uint32_t connected = vertex->record.outputs & (fragment != 0 ? fragment->record.inputs : 0u);
+        uint32_t location = 0;
+        for (uint32_t n = 0; n < 32; n++)
+            if (connected & (1u << n))
+                defines->add("#define XE_LOC_L%u %u\n", n, location++);
+        uint32_t attribute = 0;
+        for (uint32_t k = 0; k < 32; k++)
+            if (vertex->record.attributes & (1u << k)) {
+                defines->add("#define XE_ATTR_%u %u\n", k, attribute);
+                if (p->attribute_count < k_attributes) {
+                    p->attributes[p->attribute_count].location = (uint8_t)attribute;
+                    p->attributes[p->attribute_count].element = (uint8_t)k;
+                    p->attribute_count++;
+                }
+                attribute++;
+            }
+        if (fragment != 0) {
+            add_units(p, fragment, false, defines);
+            p->memexport = (fragment->record.flags & k_shader_pack_glsl_memexport) != 0;
+        }
+        add_units(p, vertex, true, defines);
+    }
+    defines->data[defines->size] = '\0';
+    return defines;
+}
+
+// The program's binary in the cache ("<key>.bin"; with "fail": the marker of a program that does not compile), or
+// false without a cache.
+bool program_cache_path(const s_gles *g, const s_program *p, const s_text *defines, const char *suffix, char *path,
+                        size_t size)
+{
+    if (g->cache_dir[0] == 0)
+        return false;
+    snprintf(path, size, "%s/%016llx.%s", g->cache_dir, (unsigned long long)program_key(g, p, defines->data), suffix);
+    return true;
+}
+
+bool file_exists(const char *path) { return access(path, F_OK) == 0; }
+
+// MemAvailable (MB) from /proc/meminfo; UINT32_MAX when unknown.
+uint32_t available_mb()
+{
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (f == 0)
+        return 0xffffffffu;
+    char line[128];
+    unsigned long kb = 0;
+    bool found = false;
+    while (!found && fgets(line, sizeof(line), f) != 0)
+        found = sscanf(line, "MemAvailable: %lu", &kb) == 1;
+    fclose(f);
+    return found ? (uint32_t)(kb >> 10) : 0xffffffffu;
+}
+
+// Links p from the cache or compiles it (warming: the start's compiles of the listed programs, whatever the memory).
+void link_program(s_gles *g, s_program *p, bool warming)
+{
+    s_shader *const vertex = p->vertex, *const geometry = p->geometry, *const fragment = p->fragment;
+    s_shader *const compute = p->compute;
+    const double start = g->log_links ? now_ms() : 0.0;
+    s_text *defines = program_defines(g, p);
+    if (defines == 0)
+        return;
+    const GLuint program = g_gl.glCreateProgram();
+    char cache_path[600] = {}, fail_path[600] = {};
+    if (program_cache_path(g, p, defines, "bin", cache_path, sizeof(cache_path))) {
+        if (load_binary(program, cache_path)) {
+            free(defines);
+            p->name = program;
+            __atomic_add_fetch(&g->programs_loaded, 1u, __ATOMIC_RELAXED);
+            if (g->log_links)
+                log_text("loaded program (modules %u / %u) in %.1f ms\n",
+                         (compute != 0 ? compute : vertex)->module_index, fragment != 0 ? fragment->module_index : 0u,
+                         now_ms() - start);
+            return;
+        }
+        program_cache_path(g, p, defines, "fail", fail_path, sizeof(fail_path));
+    }
+    const uint32_t first_module = (compute != 0 ? compute : vertex)->module_index;
+    const uint32_t fragment_module = fragment != 0 ? fragment->module_index : 0u;
+    const char *skip = fail_path[0] != 0 && file_exists(fail_path) ? "it did not compile before" : 0;
+    uint32_t available = 0;
+    if (skip == 0 && !warming && g->program_list != 0 && g->compile_min_mb != 0 &&
+        (available = available_mb()) < g->compile_min_mb)
+        skip = "too little memory to compile it now: the next start compiles it";
+    if (skip != 0) {
+        if (g->log_links || available != 0)
+            log_text("program (modules %u / %u) skipped, its draws too: %s (%u MB available)\n", first_module,
+                     fragment_module, skip, available);
+        free(defines);
+        g_gl.glDeleteProgram(program);
+        return;
+    }
+    g_gl.glProgramParameteri(program, GL_PROGRAM_BINARY_RETRIEVABLE_HINT, GL_TRUE);
+    struct { s_shader *shader; GLenum type; } stages[3] = {
+        { compute != 0 ? compute : vertex, (GLenum)(compute != 0 ? GL_COMPUTE_SHADER : GL_VERTEX_SHADER) },
+        { compute != 0 ? 0 : geometry, GL_GEOMETRY_SHADER },
+        { compute != 0 ? 0 : fragment, GL_FRAGMENT_SHADER },
+    };
+    GLuint shaders[4] = {};
+    uint32_t wanted = 0, made = 0;
+    for (const auto &stage : stages) {
+        if (stage.shader == 0)
+            continue;
+        wanted++;
+        GLuint shader;
+        if (stage.type == GL_GEOMETRY_SHADER) {
+            // the backend's own rectangle-list GS, not the pack's (rect_list_gs)
+            const uint32_t connected = vertex->record.outputs & (fragment != 0 ? fragment->record.inputs : 0u);
+            shader = rect_list_gs(defines->data, connected);
+        } else if (stage.type == GL_FRAGMENT_SHADER && g->experiment == k_experiment_flatfs) {
+            shader = compile_text(GL_FRAGMENT_SHADER, "#version 320 es\nprecision mediump float;\n"
+                                                      "layout(location = 0) out vec4 c0;\nlayout(location = 1) out vec4 c1;\n"
+                                                      "layout(location = 2) out vec4 c2;\nlayout(location = 3) out vec4 c3;\n"
+                                                      "void main() { c0 = vec4(0.5); c1 = c0; c2 = c0; c3 = c0; }\n");
+        } else {
+            shader = compile(g, stage.type, stage.shader, defines->data);
+        }
+        if (shader == 0)
+            break;
+        g_gl.glAttachShader(program, shader);
+        shaders[made++] = shader;
+    }
+    if (compute == 0 && fragment == 0 && made == wanted) {
+        // depth only: GLES programs need a fragment shader
+        const GLuint shader = compile_text(GL_FRAGMENT_SHADER, "#version 320 es\nvoid main() {}\n");
+        g_gl.glAttachShader(program, shader);
+        shaders[made++] = shader;
+        wanted++;
+    }
+    GLint linked = 0;
+    if (made == wanted) {
+        g_gl.glLinkProgram(program);
+        g_gl.glGetProgramiv(program, GL_LINK_STATUS, &linked);
+        if (!linked) {
+            char log[2048] = {};
+            g_gl.glGetProgramInfoLog(program, sizeof(log) - 1, 0, log);
+            log_text("modules %u / %u do not link: %s\n", first_module, fragment_module, log);
+        }
+    }
+    for (uint32_t i = 0; i < made; i++) {
+        g_gl.glDetachShader(program, shaders[i]);
+        g_gl.glDeleteShader(shaders[i]);
+    }
+    free(defines);
+    malloc_trim(0); // the compiler's 100+ MB, freed but kept by the allocator: back to the system
+    if (!linked) {
+        g_gl.glDeleteProgram(program);
+        if (fail_path[0] != 0)
+            if (FILE *f = fopen(fail_path, "w")) // later runs skip it (a new driver or pack: new keys)
+                fclose(f);
+        return;
+    }
+    p->name = program;
+    if (cache_path[0] != 0)
+        save_binary(program, cache_path);
+    if (g->log_links) {
+        const uint32_t n = __atomic_add_fetch(&g->programs_linked, 1u, __ATOMIC_RELAXED);
+        log_text("linked program %u (modules %u / %u) in %.1f ms, rss %u MB\n", n, first_module, fragment_module,
+                 now_ms() - start, rss_mb());
+    }
+}
+
+// ---- the program list ----
+// The Mali compiler takes seconds and 150-300 MB for the larger programs: with a level loaded the handheld has no room
+// for that. So every program a run asks for is listed in <cache>/programs.list ("pack <table crc>", then a line per
+// program: the module indices vertex geometry fragment compute (- for none), then its variant if it is not 0 or it has
+// a vertex specialization, then " s<mask>" and the 13 words of each element of the mask (s_vspec)), and the first
+// Xenos module request (the pack opening, before the game loads anything) compiles the listed programs the cache lacks. A program missing later
+// compiles only while the system has HALO3_GLES_COMPILE_MIN_MB available (default 320, 0: always); else its draws
+// are skipped for the run and the next start compiles it.
+const uint32_t k_no_module = 0xffffffffu;
+
+uint32_t module_of(const s_shader *s) { return s != 0 ? s->module_index : k_no_module; }
+
+bool same_spec(const s_vspec *a, const s_vspec *b)
+{
+    const bool none_a = a == 0 || a->mask == 0, none_b = b == 0 || b->mask == 0;
+    return none_a || none_b ? none_a == none_b : a->hash == b->hash && memcmp(a, b, sizeof(*a)) == 0;
+}
+
+bool is_listed(const s_gles *g, const s_listed &entry)
+{
+    for (uint32_t i = 0; i < g->listed.count; i++)
+        if (memcmp(g->listed.items[i].modules, entry.modules, sizeof(entry.modules)) == 0 &&
+            g->listed.items[i].variant == entry.variant && same_spec(&g->listed.items[i].spec, &entry.spec))
+            return true;
+    return false;
+}
+
+// Adds a program to the list (g->lock held).
+void list_program(s_gles *g, const s_program *p)
+{
+    static s_listed entry; // (g->lock held; s_vspec is large)
+    memset(&entry, 0, sizeof(entry));
+    const uint32_t modules[4] = { module_of(p->vertex), module_of(p->geometry), module_of(p->fragment),
+                                  module_of(p->compute) };
+    memcpy(entry.modules, modules, sizeof(modules));
+    entry.variant = p->variant;
+    if (p->spec != 0)
+        entry.spec = *p->spec;
+    if (g->program_list == 0 || is_listed(g, entry))
+        return;
+    if (s_listed *slot = g->listed.push())
+        *slot = entry;
+    char text[4][16] = { "-", "-", "-", "-" };
+    for (uint32_t i = 0; i < 4; i++)
+        if (entry.modules[i] != k_no_module)
+            snprintf(text[i], sizeof(text[i]), "%u", entry.modules[i]);
+    if (entry.variant != k_variant_emitted || entry.spec.mask != 0)
+        fprintf(g->program_list, "%s %s %s %s %u", text[0], text[1], text[2], text[3], entry.variant);
+    else
+        fprintf(g->program_list, "%s %s %s %s", text[0], text[1], text[2], text[3]);
+    if (entry.spec.mask != 0) {
+        fprintf(g->program_list, " s%x", entry.spec.mask);
+        for (uint32_t k = 0; k < 32; k++)
+            if (entry.spec.mask & (1u << k))
+                for (uint32_t w = 0; w < k_spec_words; w++)
+                    fprintf(g->program_list, " %x", entry.spec.words[k][w]);
+    }
+    fprintf(g->program_list, "\n");
+    fflush(g->program_list);
+}
+
+uint64_t spec_hash(const s_vspec &spec)
+{
+    uint64_t h = fnv64(0xcbf29ce484222325ull, &spec.mask, sizeof(spec.mask));
+    for (uint32_t k = 0; k < 32; k++)
+        if (spec.mask & (1u << k))
+            h = fnv64(h, spec.words[k], sizeof(spec.words[k]));
+    return h;
+}
+
+// p's copy of a vertex specialization (none for NULL or an empty one).
+void copy_spec(s_program *p, const s_vspec *spec)
+{
+    if (spec != 0 && spec->mask != 0 && (p->spec = (s_vspec *)malloc(sizeof(s_vspec))) != 0)
+        *p->spec = *spec;
+}
+
+// Reads the list (another pack's starts over) and opens it to add to.
+void open_program_list(s_gles *g, s_shader_pack *pack)
+{
+    if (g->cache_dir[0] == 0 || g->spirv_test)
+        return;
+    char path[600];
+    snprintf(path, sizeof(path), "%s/programs.list", g->cache_dir);
+    const uint32_t crc = shader_pack_table_crc(pack);
+    bool same_pack = false;
+    if (FILE *f = fopen(path, "r")) {
+        static char line[8192];
+        static s_listed entry;
+        unsigned long value = 0;
+        same_pack = fgets(line, sizeof(line), f) != 0 && sscanf(line, "pack %lx", &value) == 1 && value == crc;
+        while (same_pack && fgets(line, sizeof(line), f) != 0) {
+            char text[4][16];
+            unsigned variant = k_variant_emitted;
+            if (sscanf(line, "%15s %15s %15s %15s %u", text[0], text[1], text[2], text[3], &variant) < 4)
+                continue;
+            memset(&entry, 0, sizeof(entry));
+            for (uint32_t i = 0; i < 4; i++)
+                entry.modules[i] = text[i][0] == '-' ? k_no_module : (uint32_t)strtoul(text[i], 0, 10);
+            entry.variant = variant;
+            if (const char *spec = strstr(line, " s")) {
+                char *end = 0;
+                entry.spec.mask = (uint32_t)strtoul(spec + 2, &end, 16);
+                for (uint32_t k = 0; k < 32; k++)
+                    if (entry.spec.mask & (1u << k))
+                        for (uint32_t w = 0; w < k_spec_words; w++)
+                            entry.spec.words[k][w] = (uint32_t)strtoul(end, &end, 16);
+                entry.spec.hash = spec_hash(entry.spec);
+            }
+            if (s_listed *slot = g->listed.push()) // (list_program only adds lines that are not listed)
+                *slot = entry;
+        }
+        fclose(f);
+    }
+    g->program_list = fopen(path, same_pack ? "a" : "w");
+    if (g->program_list != 0 && !same_pack) {
+        fprintf(g->program_list, "pack %08x\n", crc);
+        fflush(g->program_list);
+    }
+}
+
+// Compiles the listed programs the cache lacks (into the cache only: the game loads them when it asks for them).
+void warm_programs(s_gles *g, s_shader_pack *pack)
+{
+    s_listed *entries = 0;
+    uint32_t count = 0;
+    {
+        s_lock lock(&g->lock);
+        count = g->listed.count;
+        entries = count != 0 ? (s_listed *)malloc(count * sizeof(s_listed)) : 0;
+        if (entries != 0)
+            memcpy(entries, g->listed.items, count * sizeof(s_listed));
+    }
+    if (entries == 0 || !gl_enter(g)) {
+        free(entries);
+        return;
+    }
+    const double start = now_ms();
+    uint32_t compiled = 0, failed = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        s_program *p = (s_program *)calloc(1, sizeof(s_program));
+        if (p == 0)
+            break;
+        s_shader **const stages[4] = { &p->vertex, &p->geometry, &p->fragment, &p->compute };
+        p->variant = entries[i].variant;
+        copy_spec(p, &entries[i].spec);
+        bool modules = true;
+        for (uint32_t s = 0; s < 4; s++)
+            if (entries[i].modules[s] != k_no_module) {
+                *stages[s] = (s_shader *)op_pack_xenos_module(&g->base, pack, entries[i].modules[s]);
+                modules = modules && *stages[s] != 0;
+            }
+        s_program scratch = *p; // (program_defines adds to the bindings: link_program makes p's; spec shared)
+        s_text *defines = modules ? program_defines(g, &scratch) : 0;
+        char bin[600], fail[600];
+        const bool missing = defines != 0 && program_cache_path(g, p, defines, "bin", bin, sizeof(bin)) &&
+                             program_cache_path(g, p, defines, "fail", fail, sizeof(fail)) && !file_exists(bin) &&
+                             !file_exists(fail);
+        free(defines);
+        if (missing) {
+            link_program(g, p, true);
+            (p->name != 0 ? compiled : failed)++;
+        }
+        free_program(p);
+    }
+    free(entries);
+    if (compiled + failed != 0) {
+        log_text("compiled %u listed programs the cache lacked (%u did not compile) in %.1f s, rss %u MB\n", compiled,
+                 failed, (now_ms() - start) / 1000.0, rss_mb());
+    }
+}
+
+// The vertex elements a vertex shader can be specialized to (0: none, or specialization off).
+uint32_t vertex_spec_mask(const s_gles *g, const s_shader *vertex)
+{
+    return g->vertex_spec && vertex != 0 ? vertex->record.attributes | vertex->record.buffer_elements : 0u;
+}
+
+// Lists p and links it (outside g->lock); a SPIR-V pack has nothing to compile (draws with p are skipped).
+void list_and_link(s_gles *g, s_program *p)
+{
+    {
+        s_lock lock(&g->lock);
+        list_program(g, p);
+    }
+    const bool sources = p->compute != 0 ? p->compute->pack != 0
+                                         : p->vertex->pack != 0 && (p->geometry == 0 || p->geometry->pack != 0) &&
+                                               (p->fragment == 0 || p->fragment->pack != 0);
+    if (sources)
+        link_program(g, p, false);
+}
+
+// The program of a stage set, linked once: the first caller links it, others wait for it. A generic program whose
+// vertex shader is specialized per draw (vertex_spec_mask) is only made: specialized() links it if a draw needs it.
+s_program *program_for(s_gles *g, s_shader *vertex, s_shader *geometry, s_shader *fragment, s_shader *compute,
+                       uint32_t variant = k_variant_emitted, const s_vspec *spec = 0)
+{
+    const bool link_now = spec != 0 || vertex_spec_mask(g, vertex) == 0;
+    s_program *p = 0;
+    bool link = false;
+    {
+        s_lock lock(&g->lock);
+        for (s_program *q = g->programs; q != 0; q = q->next)
+            if (q->vertex == vertex && q->geometry == geometry && q->fragment == fragment && q->compute == compute &&
+                q->variant == variant && same_spec(q->spec, spec)) {
+                p = q;
+                break;
+            }
+        if (p == 0) {
+            p = (s_program *)calloc(1, sizeof(s_program));
+            if (p == 0)
+                return 0;
+            p->vertex = vertex;
+            p->geometry = geometry;
+            p->fragment = fragment;
+            p->compute = compute;
+            p->variant = variant;
+            copy_spec(p, spec);
+            p->next = g->programs;
+            g->programs = p;
+            link = link_now;
+            p->deferred = !link_now;
+            p->ready = !link_now;
+        }
+    }
+    if (link) {
+        list_and_link(g, p);
+        __atomic_store_n(&p->ready, 1u, __ATOMIC_RELEASE);
+    } else {
+        while (!__atomic_load_n(&p->ready, __ATOMIC_ACQUIRE))
+            sched_yield();
+    }
+    return p;
+}
+
+// Links a deferred program (its first draw without a specialization).
+void ensure_linked(s_gles *g, s_program *p)
+{
+    if (__atomic_load_n(&p->deferred, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&p->deferred, 0u, __ATOMIC_ACQ_REL))
+        list_and_link(g, p);
+}
+
+// Links the specializations the program list has for `base` (a start's earlier runs drew with them): loaded now, at
+// the pipeline's creation, not at their first draw (a binary load is 2-25 ms on the handheld).
+void link_listed_specializations(s_gles *g, s_program *base)
+{
+    const uint32_t modules[4] = { module_of(base->vertex), module_of(base->geometry), module_of(base->fragment),
+                                  k_no_module };
+    s_vspec *found = 0;
+    uint32_t count = 0;
+    {
+        s_lock lock(&g->lock);
+        for (uint32_t i = 0; i < g->listed.count; i++) {
+            const s_listed &entry = g->listed.items[i];
+            if (entry.spec.mask == 0 || entry.variant != base->variant ||
+                memcmp(entry.modules, modules, sizeof(modules)) != 0)
+                continue;
+            s_vspec *grown = (s_vspec *)realloc(found, (count + 1u) * sizeof(s_vspec));
+            if (grown == 0)
+                break;
+            found = grown;
+            found[count++] = entry.spec;
+        }
+    }
+    for (uint32_t i = 0; i < count; i++)
+        if (s_program *special = program_for(g, base->vertex, base->geometry, base->fragment, 0, base->variant,
+                                             &found[i]))
+            if (base->spec_program == 0)
+                base->spec_program = special;
+    free(found);
+}
+
+s_pipeline *make_pipeline(s_gles *g, s_program *program, uint32_t bind_point, const s_gpu_graphics_state *state)
+{
+    s_pipeline *pipeline = (s_pipeline *)calloc(1, sizeof(s_pipeline));
+    if (pipeline == 0)
+        return 0;
+    pipeline->bind_point = bind_point;
+    pipeline->program = program;
+    if (state != 0) {
+        pipeline->state = *state;
+        pipeline->mode = gl_topology(state->topology);
+    }
+    __atomic_add_fetch(&g->pipelines_created, 1u, __ATOMIC_RELAXED);
+    return pipeline;
+}
+
+s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_gpu_shader_stage *stages,
+                                                   uint32_t stage_count, gpu_pipeline_layout,
+                                                   const s_gpu_graphics_state *state, uint32_t)
+{
+    s_gles *g = self_of(gpu);
+    if (!gl_enter(g))
+        return 0;
+    s_shader *vertex = 0, *geometry = 0, *fragment = 0;
+    for (uint32_t i = 0; i < stage_count; i++) {
+        if (stages[i].stage == k_gpu_stage_vertex)
+            vertex = (s_shader *)stages[i].module;
+        else if (stages[i].stage == k_gpu_stage_geometry)
+            geometry = (s_shader *)stages[i].module;
+        else if (stages[i].stage == k_gpu_stage_fragment)
+            fragment = (s_shader *)stages[i].module;
+        else {
+            LOG_ONCE("tessellation stages are not drawn with GLES yet\n");
+            return 0;
+        }
+    }
+    if (vertex == 0)
+        return 0;
+    // Without an alpha test (the frontend keys it: xe_state's fragcoord_offset[0]) the program drops its discard
+    // (k_variant_opaque), if the fragment shader has one.
+    const bool opaque = fragment != 0 && state != 0 && state->fragcoord_offset[0] == 0 &&
+                        (fragment->record.flags & k_shader_pack_glsl_alpha_test) != 0;
+    s_program *program = program_for(g, vertex, geometry, fragment, 0, opaque ? k_variant_opaque : k_variant_emitted);
+    if (program == 0)
+        return 0;
+    if (program->deferred)
+        link_listed_specializations(g, program);
+    sync_worker(g);
+    return (s_gpu_pipeline *)make_pipeline(g, program, k_gpu_bind_graphics, state);
+}
+
+gpu_pipeline_handle op_compute_pipeline_create_handle(s_gpu_backend *gpu, gpu_shader module, const char *,
+                                                      gpu_pipeline_layout)
+{
+    s_gles *g = self_of(gpu);
+    if (module == GPU_NULL_HANDLE || !gl_enter(g))
+        return GPU_NULL_HANDLE;
+    if (getenv("HALO3_GLES_NO_COMPUTE") != 0) {
+        LOG_ONCE("HALO3_GLES_NO_COMPUTE: memexport compute shaders (GPU particles) are not compiled\n");
+        return GPU_NULL_HANDLE;
+    }
+    s_program *program = program_for(g, 0, 0, 0, (s_shader *)module);
+    sync_worker(g);
+    return (gpu_pipeline_handle)program;
+}
+
+s_gpu_pipeline *op_pipeline_adopt(s_gpu_backend *gpu, gpu_pipeline_handle handle, gpu_pipeline_layout,
+                                  uint32_t bind_point)
+{
+    if (handle == GPU_NULL_HANDLE)
+        return 0;
+    return (s_gpu_pipeline *)make_pipeline(self_of(gpu), (s_program *)handle, bind_point, 0);
+}
+
+void op_pipeline_destroy(s_gpu_backend *gpu, s_gpu_pipeline *pipeline)
+{
+    s_gles *g = self_of(gpu);
+    if (g->pipeline == (const s_pipeline *)pipeline)
+        g->pipeline = 0;
+    free(pipeline); // its program stays with the shader pair
+}
+
+gpu_bind_layout op_pipeline_bind_layout(const s_gpu_backend *, const s_gpu_pipeline *, uint32_t set)
+{
+    return set == XE_SET_CONSTANTS   ? (gpu_bind_layout)k_layout_constants
+           : set == XE_SET_TEXTURES ? (gpu_bind_layout)k_layout_textures
+                                    : GPU_NULL_HANDLE;
+}
+
+uint32_t op_pipeline_vertex_streams(const s_gpu_backend *, const s_gpu_pipeline *) { return 0; }
+
+gpu_pipeline_handle op_pipeline_library_vertex_input(s_gpu_backend *, const s_gpu_graphics_state *, uint32_t)
+{
+    return GPU_NULL_HANDLE;
+}
+gpu_pipeline_handle op_pipeline_library_pre_rasterization(s_gpu_backend *, const s_gpu_shader_stage *, uint32_t,
+                                                          gpu_pipeline_layout, const s_gpu_graphics_state *, uint32_t)
+{
+    return GPU_NULL_HANDLE;
+}
+gpu_pipeline_handle op_pipeline_library_fragment_shader(s_gpu_backend *, gpu_shader, gpu_pipeline_layout, uint32_t)
+{
+    return GPU_NULL_HANDLE;
+}
+gpu_pipeline_handle op_pipeline_library_fragment_output(s_gpu_backend *, const s_gpu_graphics_state *)
+{
+    return GPU_NULL_HANDLE;
+}
+void op_pipeline_library_destroy(s_gpu_backend *, gpu_pipeline_handle) {}
+s_gpu_pipeline *op_pipeline_link(s_gpu_backend *, const gpu_pipeline_handle *, gpu_pipeline_layout,
+                                 const s_gpu_graphics_state *, uint32_t)
+{
+    return 0;
+}
+gpu_pipeline_handle op_pipeline_link_handle(s_gpu_backend *, const gpu_pipeline_handle *, gpu_pipeline_layout, uint32_t)
+{
+    return GPU_NULL_HANDLE;
+}
+void op_pipeline_replace(s_gpu_backend *, s_gpu_pipeline *, gpu_pipeline_handle) {}
+
+void op_graphics_state_static_key(const s_gpu_backend *, const s_gpu_graphics_state *state, s_gpu_graphics_state *out)
+{
+    *out = *state;
+}
+
+// ---- operations: bind groups ----
+
+gpu_bind_group op_bind_group_allocate(s_gpu_backend *gpu, gpu_bind_layout layout, uint32_t lifetime)
+{
+    s_gles *g = self_of(gpu);
+    s_lock lock(&g->lock);
+    s_group *group = g->free_groups;
+    if (group != 0)
+        g->free_groups = group->next;
+    else if ((group = (s_group *)malloc(sizeof(s_group))) == 0)
+        return GPU_NULL_HANDLE;
+    memset(group, 0, sizeof(*group));
+    group->layout = (uintptr_t)layout;
+    group->lifetime = lifetime;
+    if (lifetime == k_gpu_bind_frame || lifetime == k_gpu_bind_frame_textures) {
+        s_frame &frame = g->frames[g->frame_slot];
+        group->next = frame.groups;
+        frame.groups = group;
+    } else if (lifetime == k_gpu_bind_cached_textures) {
+        if (s_group **slot = g->cached_groups.push())
+            *slot = group;
+    }
+    return (gpu_bind_group)group;
+}
+
+void op_bind_group_free(s_gpu_backend *gpu, gpu_bind_group group)
+{
+    if (group != GPU_NULL_HANDLE)
+        retire(self_of(gpu), 0, 0, (s_group *)group);
+}
+
+void op_bind_groups_reset_cached(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    s_lock lock(&g->lock);
+    for (uint32_t i = 0; i < g->cached_groups.count; i++) {
+        if (s_retired *r = g->retired.push()) {
+            r->serial = g->frame_serial + 1u;
+            r->group = g->cached_groups.items[i];
+        }
+    }
+    g->cached_groups.count = 0;
+}
+
+void op_bind_write_buffer(s_gpu_backend *, gpu_bind_group group, uint32_t binding, uint32_t, uint32_t,
+                          s_gpu_buffer *buffer, uint32_t offset, uint32_t range)
+{
+    s_group *g = (s_group *)group;
+    if (binding >= k_group_buffers)
+        return;
+    s_buffer *b = buffer_of(buffer);
+    g->buffers[binding].buffer = b;
+    g->buffers[binding].offset = offset;
+    g->buffers[binding].range = range != 0 ? range : (b != 0 ? b->size - offset : 0);
+}
+
+void op_bind_write_image(s_gpu_backend *, gpu_bind_group group, uint32_t binding, uint32_t, uint32_t, gpu_view view)
+{
+    if (binding < k_group_images)
+        ((s_group *)group)->views[binding] = (s_view *)view;
+}
+
+void op_bind_write_sampler(s_gpu_backend *, gpu_bind_group group, uint32_t binding, uint32_t, gpu_sampler sampler)
+{
+    if (binding >= XE_BINDING_SAMPLER && binding < XE_BINDING_SAMPLER + k_group_samplers)
+        ((s_group *)group)->samplers[binding - XE_BINDING_SAMPLER] = (const s_sampler *)sampler;
+}
+
+void op_bind_write_textures(s_gpu_backend *, gpu_bind_group group, uint32_t count, const uint32_t *binding,
+                            const uint64_t *handle, uint32_t first_sampler)
+{
+    s_group *g = (s_group *)group;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t b = binding[i];
+        if (b < first_sampler) {
+            if (b < k_group_images)
+                g->views[b] = (s_view *)(uintptr_t)handle[i];
+        } else if (b >= XE_BINDING_SAMPLER && b < XE_BINDING_SAMPLER + k_group_samplers) {
+            g->samplers[b - XE_BINDING_SAMPLER] = (const s_sampler *)(uintptr_t)handle[i];
+        }
+    }
+}
+
+// ---- operations: frames ----
+
+// HALO3_FRAME_STATS: where the GPU memory is (lock held).
+// HALO3_GLES_MEMORY=1: every 2 s (loading included), the process's resident memory and what malloc holds.
+void allocator_report(s_gles *g)
+{
+    const double t = now_ms();
+    if (t - g->allocator_report_ms < 2000.0)
+        return;
+    g->allocator_report_ms = t;
+    const struct mallinfo m = mallinfo(); // glibc 2.31 on the handheld: no mallinfo2 (int fields: fine below 2 GB)
+    log_text("allocator: rss %u MB, malloc in use %.1f MB (arenas %.1f MB, mmapped %.1f MB in %d), free in arenas %.1f "
+             "MB, frame %u, objects %llu, uploaded %.1f MB\n", rss_mb(), (double)(m.uordblks + m.hblkhd) / 1048576.0,
+             (double)m.arena / 1048576.0, (double)m.hblkhd / 1048576.0, m.hblks, (double)m.fordblks / 1048576.0,
+             g->frame_serial, (unsigned long long)g->object_serial, (double)g->upload_bytes / 1048576.0);
+}
+
+void memory_report(s_gles *g)
+{
+    uint64_t total = 0, sampled = 0, unused_level0 = 0, decoded = 0, bc = 0, targets = 0;
+    uint64_t by_format[k_gpu_format_count] = {}, rgb565 = 0;
+    uint32_t count = 0;
+    for (const s_image *i = g->images; i != 0; i = i->next) {
+        count++;
+        total += i->bytes;
+        const bool target = (i->desc.usage & (k_gpu_image_color_attachment | k_gpu_image_depth_stencil_attachment |
+                                              k_gpu_image_storage)) != 0;
+        if (target) {
+            targets += i->bytes;
+            continue;
+        }
+        sampled += i->bytes;
+        if (i->desc.format < k_gpu_format_count)
+            by_format[i->desc.format] += i->bytes;
+        if (i->format.conversion == k_convert_bc1_565)
+            rgb565 += i->bytes;
+        if (i->uploaded_levels != 0 && (i->uploaded_levels & 1u) == 0)
+            unused_level0 += i->level0_bytes;
+        if (i->bc_bytes != 0) {
+            decoded += i->bytes;
+            bc += i->bc_bytes;
+        }
+    }
+    const double mb = 1.0 / (1024.0 * 1024.0);
+    log_text("memory: %u images %.1f MB (render targets %.1f, textures %.1f: never-loaded level 0 %.1f, BC decoded "
+             "%.1f from %.1f), buffers %.1f MB\n", count, total * mb, targets * mb, sampled * mb, unused_level0 * mb,
+             decoded * mb, bc * mb, __atomic_load_n(&g->buffer_bytes, __ATOMIC_RELAXED) * mb);
+    log_text("draws: %u issued, %u skipped\n", g->draws, g->draws_skipped);
+    char line[512];
+    int n = snprintf(line, sizeof(line), "memory: textures by format (MB):");
+    for (uint32_t f = 0; f < k_gpu_format_count && n > 0 && (size_t)n < sizeof(line) - 48; f++)
+        if (by_format[f] >= (1u << 20))
+            n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %.1f", gpu_format_name(f), by_format[f] * mb);
+    log_text("%s; opaque BC1 as RGB565 %.1f\n", line, rgb565 * mb);
+}
+
+void harvest_queries(s_gles *, s_frame &frame) { frame.query_count = 0; } // results are read on demand
+
+gpu_result op_frame_begin(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g))
+        return k_gpu_error;
+    s_lock lock(&g->lock);
+    const uint32_t serial = g->frame_serial + 1u;
+    const uint32_t slot = serial % g->frames_in_flight;
+    s_frame &frame = g->frames[slot];
+    wait_fence(g, frame);
+    harvest_queries(g, frame);
+    for (s_group *group = frame.groups; group != 0;) {
+        s_group *next = group->next;
+        free_group(g, group);
+        group = next;
+    }
+    frame.groups = 0;
+    collect_retired(g);
+    frame.serial = serial;
+    g->frame_serial = serial;
+    g->frame_passes = 0;
+    g->frame_slot = slot;
+    g->recording = 1;
+    if (g->profile.level != 0) {
+        profile_report(g);
+        profile_begin(g, 1, "frame start (before a pass)");
+    }
+    if (g->memory_report != 0 && serial % g->memory_report == 0)
+        memory_report(g);
+    if (g->allocator_reports)
+        allocator_report(g);
+    return k_gpu_ok;
+}
+
+gpu_result op_frame_end(s_gpu_backend *gpu, uint32_t wait)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g))
+        return k_gpu_error;
+    if (g->rendering)
+        g->rendering = 0;
+    if (tracing(g))
+        log_text("trace frame end: %u draws issued, %u skipped so far\n", g->draws, g->draws_skipped);
+    profile_begin(g, 1, "between frames (the game, CPU)");
+    s_lock lock(&g->lock);
+    s_frame &frame = g->frames[g->frame_slot];
+    frame.fence = g_gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    g_gl.glFlush();
+    g->recording = 0;
+    if (s_occlusion_stats *const o = g->occlusion) {
+        for (uint32_t i = 0; i < o->used; i++) {
+            GLuint passed = 1;
+            g_gl.glGetQueryObjectuiv(o->queries[i], GL_QUERY_RESULT, &passed); // (waits: a measurement)
+            o->draws++;
+            o->indices += o->counts[i];
+            if (!passed) {
+                o->hidden_draws++;
+                o->hidden_indices += o->counts[i];
+            }
+        }
+        o->used = 0;
+        if (++o->frames == 30) {
+            log_text("occlusion: %.0f depth-tested redraws/frame, %.1f%% of them hidden (%.1f%% of their %.0f indices)\n",
+                     o->draws / 30.0, o->draws ? 100.0 * o->hidden_draws / o->draws : 0.0,
+                     o->indices ? 100.0 * o->hidden_indices / o->indices : 0.0, o->indices / 30.0);
+            o->used = o->frames = 0;
+            o->draws = o->hidden_draws = o->indices = o->hidden_indices = 0;
+        }
+    }
+    if (wait)
+        wait_fence(g, frame);
+    return k_gpu_ok;
+}
+
+gpu_result op_frame_wait(s_gpu_backend *gpu, uint32_t slot)
+{
+    s_gles *g = self_of(gpu);
+    if (slot >= g->frames_in_flight)
+        return k_gpu_error;
+    if (g->recording && slot == g->frame_slot)
+        return k_gpu_not_ready;
+    if (!gl_enter(g))
+        return k_gpu_error;
+    // (the frontend waits for a frame to read back what it resolved: a CPU / GPU serialization when it is the last)
+    s_profile_scope scope(g, slot == (g->frame_slot + g->frames_in_flight - 1u) % g->frames_in_flight
+                                 ? "frame wait: the previous frame (a CPU readback)"
+                                 : "frame wait: an older frame (a CPU readback)");
+    s_lock lock(&g->lock);
+    wait_fence(g, g->frames[slot]);
+    return k_gpu_ok;
+}
+
+// ---- operations: render targets ----
+
+void op_render_target_destroy(s_gpu_backend *gpu, s_gpu_render_target *target);
+
+s_gpu_render_target *op_render_target_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t color_format,
+                                             uint32_t flags)
+{
+    s_render_target *t = (s_render_target *)calloc(1, sizeof(s_render_target));
+    if (t == 0)
+        return 0;
+    t->width = width;
+    t->height = height;
+    t->color_format = color_format;
+    t->depth_format = (flags & k_gpu_render_target_depth) != 0 ? gpu->caps.depth_stencil_format : k_gpu_format_undefined;
+    t->pitch = width * 4u;
+    s_gpu_image_desc desc = {};
+    desc.view_type = k_gpu_view_2d;
+    desc.format = color_format;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = desc.mip_levels = desc.array_layers = 1;
+    desc.usage = k_gpu_image_sampled | k_gpu_image_color_attachment | k_gpu_image_transfer_src | k_gpu_image_transfer_dst;
+    t->color = image_of(op_image_create(gpu, &desc));
+    t->readback = buffer_of(op_buffer_create(gpu, t->pitch * height, k_gpu_buffer_transfer_dst, k_gpu_memory_readback));
+    if (t->color == 0 || t->readback == 0) {
+        op_render_target_destroy(gpu, (s_gpu_render_target *)t);
+        return 0;
+    }
+    return (s_gpu_render_target *)t;
+}
+
+void op_render_target_destroy(s_gpu_backend *gpu, s_gpu_render_target *target)
+{
+    s_render_target *t = (s_render_target *)target;
+    if (t == 0)
+        return;
+    if (t->color != 0)
+        op_image_destroy(gpu, (s_gpu_image *)t->color);
+    if (t->readback != 0)
+        op_buffer_destroy(gpu, (s_gpu_buffer *)t->readback);
+    free(t);
+}
+
+void op_render_target_get_info(const s_gpu_backend *, const s_gpu_render_target *target, s_gpu_render_target_info *out)
+{
+    const s_render_target *t = (const s_render_target *)target;
+    out->width = t->width;
+    out->height = t->height;
+    out->color_format = t->color_format;
+    out->depth_format = t->depth_format;
+    out->readback_row_pitch = t->pitch;
+}
+
+s_gpu_image *op_render_target_color_image(s_gpu_backend *, s_gpu_render_target *target)
+{
+    return (s_gpu_image *)((s_render_target *)target)->color;
+}
+
+const void *op_render_target_read(s_gpu_backend *, s_gpu_render_target *target)
+{
+    return ((s_render_target *)target)->readback->mapped;
+}
+
+// ---- operations: rendering, clears ----
+
+void clear_attachments(s_gles *g, const s_gpu_clear &clear, const int32_t *rect)
+{
+    s_shadow &sh = g->shadow;
+    if (rect != 0) {
+        g_gl.glEnable(GL_SCISSOR_TEST);
+        g_gl.glScissor(rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]);
+    } else {
+        g_gl.glDisable(GL_SCISSOR_TEST);
+    }
+    if (clear.flags & k_gpu_clear_color) {
+        for (uint32_t i = 0; i < g->attachment_count; i++) {
+            if ((clear.color_mask & (1u << i)) == 0 || g->attachment_class[i] == 0xff)
+                continue;
+            g_gl.glColorMaski(i, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            if (g->attachment_class[i] == k_class_uint) {
+                const GLuint v[4] = { (GLuint)clear.color[0], (GLuint)clear.color[1], (GLuint)clear.color[2],
+                                      (GLuint)clear.color[3] };
+                g_gl.glClearBufferuiv(GL_COLOR, (GLint)i, v);
+            } else if (g->attachment_class[i] == k_class_sint) {
+                const GLint v[4] = { (GLint)clear.color[0], (GLint)clear.color[1], (GLint)clear.color[2],
+                                     (GLint)clear.color[3] };
+                g_gl.glClearBufferiv(GL_COLOR, (GLint)i, v);
+            } else {
+                g_gl.glClearBufferfv(GL_COLOR, (GLint)i, clear.color);
+            }
+        }
+    }
+    const bool depth = (clear.flags & k_gpu_clear_depth) != 0 && g->rendering_depth != 0;
+    const bool stencil = (clear.flags & k_gpu_clear_stencil) != 0 && g->rendering_depth != 0 &&
+                         g->rendering_depth->format.format == GL_DEPTH_STENCIL;
+    if (depth)
+        g_gl.glDepthMask(GL_TRUE);
+    if (stencil)
+        g_gl.glStencilMaskSeparate(GL_FRONT_AND_BACK, 0xffu);
+    if (depth && stencil)
+        g_gl.glClearBufferfi(GL_DEPTH_STENCIL, 0, clear.depth, (GLint)clear.stencil);
+    else if (depth)
+        g_gl.glClearBufferfv(GL_DEPTH, 0, &clear.depth);
+    else if (stencil) {
+        const GLint s = (GLint)clear.stencil;
+        g_gl.glClearBufferiv(GL_STENCIL, 0, &s);
+    }
+    // masks and scissor: set again at the next draw
+    const GLuint fbo = sh.draw_fbo;
+    sh.valid = false;
+    sh.draw_fbo = fbo;
+}
+
+void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count, s_gpu_image *depth,
+                            const s_gpu_clear *clear)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g))
+        return;
+    purge_dead_framebuffers(g);
+    s_image *c[GPU_MAX_COLOR_ATTACHMENTS] = {};
+    const uint32_t count = color_count < GPU_MAX_COLOR_ATTACHMENTS ? color_count : GPU_MAX_COLOR_ATTACHMENTS;
+    const s_image *first = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        c[i] = image_of(colors[i]);
+        if (c[i] != 0 && !ensure_storage(g, c[i]))
+            c[i] = 0;
+        g->attachment_class[i] = c[i] != 0 ? c[i]->format.cls : 0xff;
+        if (first == 0)
+            first = c[i];
+    }
+    s_image *d = image_of(depth);
+    if (first == 0)
+        first = d;
+    if (first == 0)
+        return;
+    // (numbered in the frame: the albedo and lighting passes share their attachments)
+    profile_begin(g, 1, "pass #%u %ux%u %s%s%s %s", g->frame_passes++, first->desc.width, first->desc.height,
+                  c[0] != 0 ? gpu_format_name(c[0]->desc.format) : "-", count > 1 ? " +" : "",
+                  count > 1 ? (count > 2 ? "2-3 more" : "1 more") : "", d != 0 ? gpu_format_name(d->desc.format) : "");
+    bind_draw_framebuffer(g, framebuffer_for(g, c, count, d));
+    if (tracing(g))
+        log_text("trace begin_rendering %ux%u: c0 %s c1 %s c2 %s c3 %s depth %s, clear %x mask %x color %.2f %.2f %.2f "
+                 "%.2f depth %.2f\n", first->desc.width, first->desc.height,
+                 c[0] ? gpu_format_name(c[0]->desc.format) : "-", count > 1 && c[1] ? gpu_format_name(c[1]->desc.format) : "-",
+                 count > 2 && c[2] ? gpu_format_name(c[2]->desc.format) : "-",
+                 count > 3 && c[3] ? gpu_format_name(c[3]->desc.format) : "-", d ? gpu_format_name(d->desc.format) : "-",
+                 clear ? clear->flags : 0u, clear ? clear->color_mask : 0u, clear ? clear->color[0] : 0.0f,
+                 clear ? clear->color[1] : 0.0f, clear ? clear->color[2] : 0.0f, clear ? clear->color[3] : 0.0f,
+                 clear ? clear->depth : 0.0f);
+    g->attachment_count = count;
+    memcpy(g->attachments, c, sizeof(g->attachments));
+    g->rendering_depth = d;
+    g->rendering = 1;
+    g->rendering_width = first->desc.width;
+    g->rendering_height = first->desc.height;
+    g->viewport[0] = g->viewport[1] = 0;
+    g->viewport[2] = (int32_t)first->desc.width;
+    g->viewport[3] = (int32_t)first->desc.height;
+    g->depth_range[0] = 0.0f;
+    g->depth_range[1] = 1.0f;
+    memcpy(g->scissor, g->viewport, sizeof(g->scissor));
+    if (clear == 0)
+        return;
+    if (clear->flags & k_gpu_discard_color) {
+        GLenum discard[GPU_MAX_COLOR_ATTACHMENTS];
+        GLsizei n = 0;
+        for (uint32_t i = 0; i < count; i++)
+            if (c[i] != 0 && (clear->color_mask & (1u << i)) != 0 && (clear->flags & k_gpu_clear_color) == 0)
+                discard[n++] = GL_COLOR_ATTACHMENT0 + i;
+        if (n != 0)
+            g_gl.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, n, discard);
+    }
+    if (clear->flags & (k_gpu_clear_color | k_gpu_clear_depth | k_gpu_clear_stencil))
+        clear_attachments(g, *clear, 0);
+}
+
+void op_cmd_end_rendering(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (g->rendering)
+        profile_begin(g, 1, "outside passes");
+    g->rendering = 0;
+    g->rendering_depth = 0;
+}
+
+void op_cmd_clear_attachments(s_gpu_backend *gpu, const s_gpu_clear *clear, const int32_t *rects, uint32_t rect_count)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g) || !g->rendering)
+        return;
+    if (rects == 0) {
+        clear_attachments(g, *clear, 0);
+        return;
+    }
+    for (uint32_t i = 0; i < rect_count; i++)
+        clear_attachments(g, *clear, rects + 4 * i);
+}
+
+// ---- operations: copies ----
+
+// A blit between two images (any thread state: it leaves the shadow's framebuffer binding unknown).
+void blit(s_gles *g, s_image *source, uint32_t source_level, uint32_t source_layer, int32_t sx0, int32_t sy0,
+          int32_t sx1, int32_t sy1, s_image *destination, uint32_t level, uint32_t layer, int32_t dx0, int32_t dy0,
+          int32_t dx1, int32_t dy1, GLbitfield mask, GLenum filter)
+{
+    bind_scratch(g, GL_READ_FRAMEBUFFER, source, source_level, source_layer);
+    bind_scratch(g, GL_DRAW_FRAMEBUFFER, destination, level, layer);
+    if (g->shadow.scissor_on || !g->shadow.valid) {
+        g_gl.glDisable(GL_SCISSOR_TEST);
+        g->shadow.scissor_on = false;
+    }
+    if (mask & GL_COLOR_BUFFER_BIT)
+        g_gl.glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (mask & GL_DEPTH_BUFFER_BIT)
+        g_gl.glDepthMask(GL_TRUE);
+    if (mask & GL_STENCIL_BUFFER_BIT)
+        g_gl.glStencilMaskSeparate(GL_FRONT_AND_BACK, 0xffu);
+    g_gl.glBlitFramebuffer(sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter);
+    g->shadow.valid = false;
+}
+
+bool copy_pass(s_gles *g, s_image *source, int32_t sx, int32_t sy, uint32_t width, uint32_t height, s_image *destination,
+               uint32_t level, uint32_t layer, int32_t dx, int32_t dy);
+
+void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t source_x, int32_t source_y,
+                       uint32_t width, uint32_t height, s_gpu_image *destination_handle, uint32_t destination_level,
+                       uint32_t destination_layer, int32_t destination_x, int32_t destination_y,
+                       uint32_t destination_width, uint32_t destination_height)
+{
+    s_gles *g = self_of(gpu);
+    const double entered = now_ms();
+    s_profile_scope profile(g, "copy image");
+    const double profiled = now_ms();
+    s_image *source = image_of(source_handle), *destination = image_of(destination_handle);
+    if (!cmd_enter(g) || source == 0 || destination == 0 || !ensure_storage(g, source) ||
+        !ensure_storage(g, destination))
+        return;
+    if (source->level_offset != 0 || destination_level < destination->level_offset) {
+        LOG_ONCE("a copy with a texture whose top levels are not stored is not done\n");
+        return;
+    }
+    destination_level -= destination->level_offset;
+    if (tracing(g))
+        log_text("trace copy_image %s %d,%d %ux%u -> %s level %u layer %u %d,%d %ux%u (profile mark %.2f ms, "
+                 "storage %.2f ms)\n",
+                 gpu_format_name(source->desc.format), source_x, source_y, width, height,
+                 gpu_format_name(destination->desc.format), destination_level, destination_layer, destination_x,
+                 destination_y, destination_width, destination_height, profiled - entered, now_ms() - profiled);
+    const bool same_size = width == destination_width && height == destination_height;
+    // Same-format copies of uncompressed float-class images (the resolves of render targets) as a pass (copy_pass),
+    // else a framebuffer blit: the Mali driver's glCopyImageSubData and glBlitFramebuffer wait on the CPU for the GPU
+    // to finish the source (~5.6 ms per resolve at 480x270, 18 a frame: over half the recording thread's wall time).
+    const bool blittable = source->format.cls == k_class_float && source->format.block_bytes == 0 &&
+                           destination->format.block_bytes == 0;
+    if (same_size && blittable &&
+        copy_pass(g, source, source_x, source_y, width, height, destination, destination_level, destination_layer,
+                  destination_x, destination_y))
+        return;
+    if (same_size && source->format.internal == destination->format.internal && !blittable) {
+        g_gl.glCopyImageSubData(source->name, source->target, 0, source_x, source_y, 0, destination->name,
+                                destination->target, (GLint)destination_level, destination_x, destination_y,
+                                (GLint)destination_layer, (GLsizei)width, (GLsizei)height, 1);
+        return;
+    }
+    const uint8_t sc = source->format.cls, dc = destination->format.cls;
+    if (sc != dc) {
+        LOG_ONCE("copy between %s and %s images is not done (no GL blit between their kinds)\n",
+                 gpu_format_name(source->desc.format), gpu_format_name(destination->desc.format));
+        return;
+    }
+    const GLbitfield mask = sc == k_class_depth ? GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT : GL_COLOR_BUFFER_BIT;
+    const GLenum filter = sc == k_class_float && !same_size ? GL_LINEAR : GL_NEAREST;
+    blit(g, source, 0, 0, source_x, source_y, source_x + (int32_t)width, source_y + (int32_t)height, destination,
+         destination_level, destination_layer, destination_x, destination_y, destination_x + (int32_t)destination_width,
+         destination_y + (int32_t)destination_height, mask, filter);
+}
+
+void op_cmd_copy_depth(s_gpu_backend *gpu, s_gpu_image *source, int32_t source_x, int32_t source_y, uint32_t width,
+                       uint32_t height, s_gpu_image *destination, int32_t destination_x, int32_t destination_y)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "copy depth");
+    if (!cmd_enter(g) || source == 0 || destination == 0 || !ensure_storage(g, image_of(source)) ||
+        !ensure_storage(g, image_of(destination)))
+        return;
+    blit(g, image_of(source), 0, 0, source_x, source_y, source_x + (int32_t)width, source_y + (int32_t)height,
+         image_of(destination), 0, 0, destination_x, destination_y, destination_x + (int32_t)width,
+         destination_y + (int32_t)height, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+}
+
+void op_cmd_copy_rects(s_gpu_backend *gpu, s_gpu_image *source_handle, s_gpu_image *destination_handle,
+                       const s_gpu_copy_rect *rects, uint32_t count)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "copy rectangles");
+    s_image *source = image_of(source_handle), *destination = image_of(destination_handle);
+    if (!cmd_enter(g) || source == 0 || destination == 0 || !ensure_storage(g, source) ||
+        !ensure_storage(g, destination))
+        return;
+    for (uint32_t i = 0; i < count; i++) {
+        const s_gpu_copy_rect &r = rects[i];
+        g_gl.glCopyImageSubData(source->name, source->target, 0, r.source_x, r.source_y, 0, destination->name,
+                                destination->target, 0, r.destination_x, r.destination_y, 0, (GLsizei)r.width,
+                                (GLsizei)r.height, 1);
+    }
+}
+
+void op_cmd_set_viewport(s_gpu_backend *gpu, float x, float y, float width, float height, float min_depth,
+                         float max_depth)
+{
+    s_gles *g = self_of(gpu);
+    // D3D's top-left origin is GL's window origin here: the shaders flip y, so row 0 of every target is the top
+    g->viewport[0] = round_to_int(x);
+    g->viewport[1] = round_to_int(y);
+    g->viewport[2] = round_to_int(width);
+    g->viewport[3] = round_to_int(height);
+    g->depth_range[0] = min_depth;
+    g->depth_range[1] = max_depth;
+}
+
+void op_cmd_set_scissor(s_gpu_backend *gpu, int32_t x, int32_t y, uint32_t width, uint32_t height)
+{
+    s_gles *g = self_of(gpu);
+    g->scissor[0] = x;
+    g->scissor[1] = y;
+    g->scissor[2] = (int32_t)width;
+    g->scissor[3] = (int32_t)height;
+}
+
+void op_cmd_bind_pipeline(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, const s_gpu_graphics_state *state)
+{
+    s_gles *g = self_of(gpu);
+    const s_pipeline *p = (const s_pipeline *)pipeline;
+    g->pipeline = p;
+    if (p != 0 && p->bind_point == k_gpu_bind_graphics)
+        g->state = state != 0 ? *state : p->state;
+}
+
+void op_cmd_bind_group(s_gpu_backend *gpu, const s_gpu_pipeline *, uint32_t set, gpu_bind_group group,
+                       uint32_t offset_count, const uint32_t *offsets)
+{
+    s_gles *g = self_of(gpu);
+    if (set > 1)
+        return;
+    g->groups[set] = (s_group *)group;
+    if (set == XE_SET_CONSTANTS) {
+        g->dynamic_offset_count = offset_count < GPU_MAX_DYNAMIC_OFFSETS ? offset_count : GPU_MAX_DYNAMIC_OFFSETS;
+        memcpy(g->dynamic_offsets, offsets, g->dynamic_offset_count * sizeof(uint32_t));
+    }
+}
+
+void op_cmd_bind_group_pair(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, gpu_bind_group group0,
+                            uint32_t offset_count0, const uint32_t *offsets0, gpu_bind_group group1)
+{
+    op_cmd_bind_group(gpu, pipeline, XE_SET_CONSTANTS, group0, offset_count0, offsets0);
+    op_cmd_bind_group(gpu, pipeline, XE_SET_TEXTURES, group1, 0, 0);
+}
+
+void op_cmd_bind_vertex_buffer(s_gpu_backend *, uint32_t, const s_gpu_buffer *, uint32_t, uint32_t) {}
+
+void op_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t offset, uint32_t index_type)
+{
+    s_gles *g = self_of(gpu);
+    g->index_buffer = buffer_of(buffer);
+    g->index_offset = offset;
+    g->index_type = index_type == k_gpu_index_uint32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+    g->index_size = index_type == k_gpu_index_uint32 ? 4u : 2u;
+}
+
+void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *, s_gpu_buffer *const *streams,
+                              s_gpu_buffer *const *exports)
+{
+    s_gles *g = self_of(gpu);
+    for (uint32_t s = 0; s < GPU_XENOS_STREAM_VIEWS; s++)
+        g->streams[s] = buffer_of(streams[s]);
+    for (uint32_t e = 0; e < GPU_XENOS_EXPORT_VIEWS; e++)
+        g->exports[e] = buffer_of(exports[e]);
+}
+
+// The draw's uniform blocks (bind group 0 with its dynamic offsets).
+void bind_blocks(s_gles *g)
+{
+    const s_group *group = g->groups[XE_SET_CONSTANTS];
+    if (group == 0)
+        return;
+    uint32_t dynamic = 0;
+    s_shadow &sh = g->shadow;
+    for (uint32_t b = 0; b < k_group_buffers; b++) {
+        const s_buffer_binding &binding = group->buffers[b];
+        if (binding.buffer == 0)
+            continue;
+        const uint32_t offset = binding.offset + (dynamic < g->dynamic_offset_count ? g->dynamic_offsets[dynamic] : 0u);
+        dynamic++;
+        if (binding.buffer->flush_explicit) {
+            // (the experiment: what the CPU wrote, made visible to this draw)
+            g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, binding.buffer->name);
+            g_gl.glFlushMappedBufferRange(GL_COPY_WRITE_BUFFER, offset, binding.range);
+            g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+        }
+        if (sh.ubo[b] == binding.buffer->serial && sh.ubo_offset[b] == offset && sh.ubo_size[b] == binding.range)
+            continue;
+        g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, b, binding.buffer->name, offset, binding.range);
+        sh.ubo[b] = binding.buffer->serial;
+        sh.ubo_offset[b] = offset;
+        sh.ubo_size[b] = binding.range;
+    }
+}
+
+// The program's texture units from bind group 1 (a view of another kind than the unit's, or none: a zero texture).
+void bind_units(s_gles *g, const s_program *program)
+{
+    const s_group *group = g->groups[XE_SET_TEXTURES];
+    s_shadow &sh = g->shadow;
+    if (sh.sampler_epoch != g->sampler_epoch) {
+        sh.sampler_epoch = g->sampler_epoch;
+        memset(sh.sampler, 0xff, sizeof(sh.sampler));
+    }
+    static const GLenum k_swizzle[4] = { GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
+                                         GL_TEXTURE_SWIZZLE_A };
+    for (uint32_t i = 0; i < program->unit_count; i++) {
+        const s_unit_binding &unit = program->units[i];
+        const uint32_t u = unit.unit;
+        const s_view *view = group != 0 && unit.image_binding < k_group_images ? group->views[unit.image_binding] : 0;
+        if (view != 0 && (view->target != unit.target || !ensure_storage(g, view->image)))
+            view = 0;
+        GLuint sampler = 0;
+        if (group != 0 && unit.sampler_binding >= XE_BINDING_SAMPLER &&
+            unit.sampler_binding < XE_BINDING_SAMPLER + k_group_samplers)
+            sampler = sampler_name(g, group->samplers[unit.sampler_binding - XE_BINDING_SAMPLER],
+                                   view != 0 ? view->image->level_offset : 0u);
+        const uint64_t serial = view != 0 ? view->image->serial : k_dummy_serial + unit.target;
+        if (sh.texture[u] != serial || sh.texture_target[u] != unit.target) {
+            set_unit(g, u);
+            g_gl.glBindTexture(unit.target, view != 0 ? view->image->name : dummy_for(g, unit.target));
+            sh.texture[u] = serial;
+            sh.texture_target[u] = unit.target;
+        }
+        if (view != 0 && memcmp(view->image->bound_swizzle, view->swizzle, sizeof(view->swizzle)) != 0) {
+            set_unit(g, u);
+            for (uint32_t c = 0; c < 4; c++)
+                if (view->image->bound_swizzle[c] != view->swizzle[c])
+                    g_gl.glTexParameteri(unit.target, k_swizzle[c], view->swizzle[c]);
+            memcpy(view->image->bound_swizzle, view->swizzle, sizeof(view->swizzle));
+        }
+        if (sh.sampler[u] != sampler) {
+            g_gl.glBindSampler(u, sampler);
+            sh.sampler[u] = sampler;
+        }
+    }
+}
+
+// What the draw's constant block `binding` holds (the frontend's ring, mapped), or NULL.
+const uint8_t *block_data(const s_gles *g, uint32_t binding)
+{
+    const s_group *group = g->groups[XE_SET_CONSTANTS];
+    if (group == 0 || binding >= k_group_buffers)
+        return 0;
+    const s_buffer_binding &block = group->buffers[binding];
+    if (block.buffer == 0 || block.buffer->mapped == 0)
+        return 0;
+    uint32_t dynamic = 0;
+    for (uint32_t b = 0; b < binding; b++)
+        dynamic += group->buffers[b].buffer != 0;
+    return block.buffer->mapped + block.offset + (dynamic < g->dynamic_offset_count ? g->dynamic_offsets[dynamic] : 0u);
+}
+
+xe_vertex_element fetch_element(const uint8_t *fetch, uint32_t k)
+{
+    xe_vertex_element element;
+    memcpy(&element, fetch + offsetof(xe_vertex_fetch, element) + sizeof(xe_vertex_element) * k, sizeof(element));
+    return element;
+}
+
+xe_vertex_stream fetch_stream(const uint8_t *fetch, uint32_t s)
+{
+    xe_vertex_stream stream;
+    memcpy(&stream, fetch + offsetof(xe_vertex_fetch, stream) + sizeof(xe_vertex_stream) * s, sizeof(stream));
+    return stream;
+}
+
+void bind_storage(s_gles *g, uint32_t binding, const s_buffer *buffer)
+{
+    uint64_t &bound = g->shadow.storage[binding & 15u];
+    if (bound != buffer->serial) {
+        g_gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, buffer->name);
+        bound = buffer->serial;
+    }
+}
+
+// The program's vertex elements read through buffers (texture buffers in the vertex stages, storage buffers in compute:
+// the whole stream, XeVertexFetch.stream[s].x the byte offset of vertex 0 in it) and its memexport buffers.
+void bind_buffers(s_gles *g, const s_program *program)
+{
+    s_shadow &sh = g->shadow;
+    const uint8_t *fetch = program->buffer_count != 0 ? block_data(g, XE_BINDING_VERTEX_FETCH) : 0;
+    for (uint32_t i = 0; i < program->buffer_count && fetch != 0; i++) {
+        const s_buffer_binding_element &b = program->buffers[i];
+        const xe_vertex_element element = fetch_element(fetch, b.element);
+        const s_buffer *buffer = element.stream < GPU_XENOS_STREAM_VIEWS ? g->streams[element.stream] : 0;
+        if (buffer == 0)
+            continue;
+        if (b.storage) {
+            bind_storage(g, b.unit, buffer);
+            continue;
+        }
+        if (b.unit >= k_units)
+            continue;
+        GLuint &texture = g->buffer_textures[b.unit];
+        if (texture == 0)
+            g_gl.glGenTextures(1, &texture);
+        uint32_t size = buffer->size & ~3u;
+        if (size > g->max_texture_buffer_bytes) {
+            LOG_ONCE("a vertex stream of %u bytes is read through a texture buffer of %u bytes at most: its end is not "
+                     "seen\n", size, g->max_texture_buffer_bytes);
+            size = g->max_texture_buffer_bytes;
+        }
+        if (sh.texture[b.unit] != k_buffer_texture_serial || sh.texture_target[b.unit] != GL_TEXTURE_BUFFER) {
+            set_unit(g, b.unit);
+            g_gl.glBindTexture(GL_TEXTURE_BUFFER, texture);
+            sh.texture[b.unit] = k_buffer_texture_serial;
+            sh.texture_target[b.unit] = GL_TEXTURE_BUFFER;
+        }
+        if (g->buffer_texture_serial[b.unit] != buffer->serial || g->buffer_texture_size[b.unit] != size) {
+            set_unit(g, b.unit);
+            g_gl.glTexBufferRange(GL_TEXTURE_BUFFER, GL_R32UI, buffer->name, 0, size);
+            g->buffer_texture_serial[b.unit] = buffer->serial;
+            g->buffer_texture_size[b.unit] = size;
+        }
+    }
+    if (program->memexport)
+        for (uint32_t e = 0; e < GPU_XENOS_EXPORT_VIEWS; e++)
+            if (g->exports[e] != 0)
+                bind_storage(g, e, g->exports[e]);
+}
+
+// The program's vertex attributes: element k's raw words from its stream (xe_vertex_fetch in the draw's block 5), at
+// the vertex index the shaders use: gl_VertexID (with the base vertex) + XeSystem.vertex.x.
+void bind_attributes(s_gles *g, const s_program *program)
+{
+    s_shadow &sh = g->shadow;
+    const uint8_t *fetch = program->attribute_count != 0 ? block_data(g, XE_BINDING_VERTEX_FETCH) : 0;
+    const uint8_t *system = program->attribute_count != 0 ? block_data(g, XE_BINDING_SYSTEM) : 0;
+    int32_t vertex_offset = 0;
+    if (system != 0)
+        memcpy(&vertex_offset, system + offsetof(xe_system, vertex), sizeof(vertex_offset));
+    uint32_t wanted = 0;
+    for (uint32_t a = 0; a < program->attribute_count && fetch != 0; a++) {
+        const s_attribute_binding &attribute = program->attributes[a];
+        const xe_vertex_element element = fetch_element(fetch, attribute.element);
+        if (element.stream >= GPU_XENOS_STREAM_VIEWS || g->streams[element.stream] == 0)
+            continue;
+        const xe_vertex_stream stream = fetch_stream(fetch, element.stream);
+        uint32_t words;
+        switch (element.format) {
+        case 25: case 31: case 33: case 36: words = 1; break; // 16_16 and 32 formats: one word (16_16: two halves)
+        case 26: case 32: case 34: case 37: words = 2; break;
+        case 57: words = 3; break;
+        case 35: case 38: words = 4; break;
+        default: words = 1; break;
+        }
+        // one vertex buffer binding per attribute (binding = location): vertex array state, which clears and copies
+        // leave alone
+        const GLuint location = attribute.location;
+        if (location >= k_attributes)
+            continue;
+        wanted |= 1u << location;
+        if (!(sh.attributes_enabled & (1u << location))) {
+            g_gl.glEnableVertexAttribArray(location);
+            sh.attributes_enabled |= 1u << location;
+        }
+        if (sh.attribute_words[location] != words) {
+            g_gl.glVertexAttribIFormat(location, (GLint)words, GL_UNSIGNED_INT, 0);
+            g_gl.glVertexAttribBinding(location, location);
+            sh.attribute_words[location] = words;
+        }
+        const s_buffer *buffer = g->streams[element.stream];
+        const uint32_t stride = stream.stride_endian & 0xffffu;
+        const int64_t start = (int64_t)stream.address_lo + element.offset_bytes + (int64_t)vertex_offset * stride;
+        if (start < 0)
+            continue;
+        const uint32_t offset = (uint32_t)start;
+        if (sh.binding_buffer[location] != buffer->serial || sh.binding_offset[location] != offset ||
+            sh.binding_stride[location] != stride) {
+            g_gl.glBindVertexBuffer(location, buffer->name, offset, (GLsizei)stride);
+            sh.binding_buffer[location] = buffer->serial;
+            sh.binding_offset[location] = offset;
+            sh.binding_stride[location] = stride;
+        }
+    }
+    const uint32_t stale = sh.attributes_enabled & ~wanted;
+    for (uint32_t location = 0; location < k_attributes; location++) {
+        if (stale & (1u << location)) {
+            g_gl.glDisableVertexAttribArray(location);
+            g_gl.glVertexAttribI4ui(location, 0, 0, 0, 0);
+        }
+    }
+    sh.attributes_enabled &= wanted;
+}
+
+// HALO3_GLES_TRACE: one draw of the traced frame (after its binds).
+void trace_draw(s_gles *g, const char *kind, uint32_t count, int32_t base)
+{
+    const s_pipeline *p = g->pipeline;
+    const s_program *program = p != 0 ? p->program : 0;
+    const s_gpu_graphics_state &s = g->state;
+    char units[512];
+    int n = 0;
+    units[0] = '\0';
+    const s_group *group = g->groups[XE_SET_TEXTURES];
+    for (uint32_t i = 0; program != 0 && i < program->unit_count && n < (int)sizeof(units) - 64; i++) {
+        const s_unit_binding &u = program->units[i];
+        const s_view *view = group != 0 && u.image_binding < k_group_images ? group->views[u.image_binding] : 0;
+        bool attached = view != 0 && view->image == g->rendering_depth;
+        for (uint32_t a = 0; view != 0 && a < g->attachment_count; a++)
+            attached = attached || view->image == g->attachments[a];
+        n += snprintf(units + n, sizeof(units) - (size_t)n, " u%u:%s%s", u.unit,
+                      view == 0 ? "none" : view->target != u.target ? "kind!" : gpu_format_name(view->image->desc.format),
+                      attached ? "(ATTACHED)" : "");
+        if (view != 0 && view->target == u.target)
+            n += snprintf(units + n, sizeof(units) - (size_t)n, "/%ux%u", view->image->desc.width, view->image->desc.height);
+    }
+    log_text("trace %s %u base %d: vs %d gs %d fs %d prog %u, mode 0x%x, vp %d,%d %dx%d z %.2f-%.2f, sc %d,%d %dx%d, "
+             "depth t%u w%u c%u, stencil %u, cull %u front %u, blend0 %u mask0 %x, attr %u buf %u%s\n", kind, count, base,
+             program && program->vertex ? (int)program->vertex->module_index : -1,
+             program && program->geometry ? (int)program->geometry->module_index : -1,
+             program && program->fragment ? (int)program->fragment->module_index : -1, program ? program->name : 0u,
+             gl_topology(s.topology), g->viewport[0], g->viewport[1], g->viewport[2], g->viewport[3], g->depth_range[0],
+             g->depth_range[1], g->scissor[0], g->scissor[1], g->scissor[2], g->scissor[3], s.depth_test, s.depth_write,
+             s.depth_compare, s.stencil_test, s.cull_mode, s.front_face, s.blend[0].enable, s.blend[0].write_mask,
+             program ? program->attribute_count : 0u, program ? program->buffer_count : 0u, units);
+    // the attributes' streams and the first vertex's words as stored (big-endian guest data before the shader's swap)
+    const uint8_t *fetch = block_data(g, XE_BINDING_VERTEX_FETCH), *system = block_data(g, XE_BINDING_SYSTEM);
+    int32_t vertex_x = 0;
+    if (system != 0)
+        memcpy(&vertex_x, system + offsetof(xe_system, vertex), 4);
+    for (uint32_t a = 0; program != 0 && fetch != 0 && a < program->attribute_count; a++) {
+        const xe_vertex_element e = fetch_element(fetch, program->attributes[a].element);
+        const xe_vertex_stream st = fetch_stream(fetch, e.stream < 16 ? e.stream : 0);
+        const s_buffer *b = e.stream < GPU_XENOS_STREAM_VIEWS ? g->streams[e.stream] : 0;
+        uint32_t words[4] = {};
+        const uint64_t at = (uint64_t)st.address_lo + e.offset_bytes + (int64_t)vertex_x * (st.stride_endian & 0xffffu);
+        if (b != 0 && b->mapped != 0 && at + 16 <= b->size)
+            memcpy(words, b->mapped + at, 16);
+        log_text("trace   attr loc %u element %u: stream %u (%s, %u bytes%s) at %u size %u stride %u endian %u, offset %u "
+                 "format %u, vertex.x %d, first %08x %08x %08x %08x\n", program->attributes[a].location,
+                 program->attributes[a].element, e.stream, b != 0 ? "bound" : "unbound", b != 0 ? b->size : 0u,
+                 b != 0 && b->mapped ? ", mapped" : "", st.address_lo, st.size_bytes, st.stride_endian & 0xffffu,
+                 st.stride_endian >> 16, e.offset_bytes, e.format, vertex_x, words[0], words[1], words[2], words[3]);
+    }
+}
+
+// The draw's vertex declaration as constants for `base` (s_vspec), from its XeVertexFetch block.
+void make_vspec(const uint8_t *fetch, uint32_t mask, s_vspec *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->mask = mask;
+    for (uint32_t k = 0; k < 32; k++)
+        if (mask & (1u << k)) {
+            const xe_vertex_element element = fetch_element(fetch, k);
+            memcpy(out->words[k], &element, 16);
+            memcpy(out->words[k] + 4, fetch + offsetof(xe_vertex_fetch, unpack) + 16u * k, 16);
+            memcpy(out->words[k] + 8, fetch + offsetof(xe_vertex_fetch, denominator) + 16u * k, 16);
+            out->words[k][12] = fetch_stream(fetch, element.stream & 15u).stride_endian;
+        }
+    out->hash = spec_hash(*out);
+}
+
+// The program to draw with: `base` specialized to the draw's vertex declaration when that is on and links, else
+// `base` itself (linked now if it was deferred). The recording thread's only. Within a frame the frontend's ring only
+// grows, so the same XeVertexFetch block address there is the same declaration: the last one's program, unread.
+const s_program *specialized(s_gles *g, s_program *base)
+{
+    const uint32_t mask = base->spec == 0 ? vertex_spec_mask(g, base->vertex) : 0u;
+    const uint8_t *fetch = mask != 0 ? block_data(g, XE_BINDING_VERTEX_FETCH) : 0;
+    if (fetch != 0) {
+        s_program *special = base->spec_program;
+        if (special == 0 || fetch != base->spec_fetch || g->frame_serial != base->spec_frame) {
+            static s_vspec spec;
+            make_vspec(fetch, mask, &spec);
+            if (special == 0 || special->spec == 0 || special->spec->hash != spec.hash)
+                special = base->spec_program = program_for(g, base->vertex, base->geometry, base->fragment, 0,
+                                                           base->variant, &spec);
+            base->spec_fetch = fetch;
+            base->spec_frame = g->frame_serial;
+        }
+        if (special != 0 && special->name != 0)
+            return special;
+    }
+    ensure_linked(g, base);
+    return base;
+}
+
+// Everything a draw needs bound; false: the draw is skipped (no program).
+bool prepare_draw(s_gles *g)
+{
+    const s_pipeline *p = g->pipeline;
+    // (a deferred program links at its first draw: specialized)
+    const bool no_program = p == 0 || p->program == 0 || (p->program->name == 0 && !p->program->deferred);
+    if (no_program || !g->rendering) {
+        if (tracing(g))
+            log_text("trace draw skipped: %s\n", p == 0 ? "no pipeline" : no_program ? "no program" : "not rendering");
+        g->draws_skipped++;
+        return false;
+    }
+    s_skip_cycle &skip = g->profile.skip;
+    if (skip.set_count != 0) {
+        const uint32_t vertex = module_of(p->program->vertex), fragment = module_of(p->program->fragment);
+        for (uint32_t i = 0; i < skip.counts[skip.current]; i++)
+            if (skip.modules[skip.current][i] == vertex || skip.modules[skip.current][i] == fragment) {
+                skip.skipped++;
+                return false;
+            }
+    }
+    g->draws++;
+    const double binds = g->profile.level == 4 ? now_ms() : 0.0;
+    const s_program *program = specialized(g, p->program);
+    if (program->name == 0) {
+        g->draws_skipped++;
+        return false;
+    }
+    s_shadow &sh = g->shadow;
+    const bool valid = sh.valid;
+    if (!valid || sh.program != program->name) {
+        g_gl.glUseProgram(program->name);
+        sh.program = program->name;
+    }
+    apply_state(g, g->state);
+    apply_viewport_scissor(g);
+    bind_blocks(g);
+    bind_buffers(g, program);
+    bind_units(g, program);
+    bind_attributes(g, program);
+    sh.valid = true;
+    if (g->profile.level == 4)
+        g->profile.cpu.binds += now_ms() - binds;
+    return true;
+}
+
+// HALO3_GLES_PROFILE=2: a draw's time, by its program and pass size (its pass gets it at level 1)
+void profile_draw(s_gles *g, uint32_t vertices)
+{
+    if (g->profile.level < 2)
+        return;
+    const s_program *p = g->pipeline->program;
+    profile_begin(g, 2, "draw %ux%u modules %u%s / %u", g->rendering_width, g->rendering_height,
+                  p->vertex->module_index, p->geometry != 0 ? " (rectangles)" : "",
+                  p->fragment != 0 ? p->fragment->module_index : 0u);
+    if (g->profile.current >= 0)
+        g->profile.entries[g->profile.current].vertices += vertices;
+}
+
+void profile_draw_call(s_gles *g, double start)
+{
+    if (g->profile.level == 4) {
+        g->profile.cpu.draws += now_ms() - start;
+        g->profile.cpu.draw_count++;
+    } else if (g->profile.level >= 2 && g->profile.current >= 0) {
+        g->profile.entries[g->profile.current].cpu_ms += now_ms() - start;
+    }
+}
+
+// The vertices an indexed draw makes the GPU shade: its indices' range (the restart index aside), read back.
+void profile_index_range(s_gles *g, uintptr_t offset, uint32_t count)
+{
+    if (g->profile.current < 0 || count == 0)
+        return;
+    const uint32_t bytes = count * g->index_size;
+    const void *data = g_gl.glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, (GLintptr)offset, bytes, GL_MAP_READ_BIT);
+    if (data == 0)
+        return;
+    uint32_t low = 0xffffffffu, high = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const uint32_t index = g->index_size == 2 ? ((const uint16_t *)data)[i] : ((const uint32_t *)data)[i];
+        if (index == (g->index_size == 2 ? 0xffffu : 0xffffffffu))
+            continue;
+        low = index < low ? index : low;
+        high = index > high ? index : high;
+    }
+    g_gl.glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+    if (high >= low)
+        g->profile.entries[g->profile.current].range += high - low + 1u;
+}
+
+void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g) || !prepare_draw(g))
+        return;
+    profile_draw(g, vertex_count * (instance_count != 0 ? instance_count : 1u));
+    const bool probe = tracing(g) && g->pipeline->program->geometry != 0 && g->attachment_class[0] == k_class_float;
+    float before[4] = {}, after[4] = {};
+    if (tracing(g))
+        trace_draw(g, "draw", vertex_count, (int32_t)first_vertex);
+    if (probe) {
+        // HALO3_GLES_TRACE: what a geometry-shader draw does to the target's center texel
+        g_gl.glBindFramebuffer(GL_READ_FRAMEBUFFER, g->shadow.draw_fbo);
+        g_gl.glReadBuffer(GL_COLOR_ATTACHMENT0);
+        g_gl.glReadPixels((GLint)g->rendering_width / 4, (GLint)g->rendering_height / 4, 1, 1, GL_RGBA, GL_FLOAT, before);
+    }
+    const double call = g->profile.level >= 2 ? now_ms() : 0.0;
+    g_gl.glDrawArraysInstanced(gl_topology(g->state.topology), (GLint)first_vertex, (GLsizei)vertex_count,
+                               (GLsizei)(instance_count != 0 ? instance_count : 1u));
+    profile_draw_call(g, call);
+    if (probe) {
+        g_gl.glReadPixels((GLint)g->rendering_width / 4, (GLint)g->rendering_height / 4, 1, 1, GL_RGBA, GL_FLOAT, after);
+        log_text("trace   center texel %.4f %.4f %.4f %.4f -> %.4f %.4f %.4f %.4f (GL error 0x%x)\n", before[0], before[1],
+                 before[2], before[3], after[0], after[1], after[2], after[3], g_gl.glGetError());
+    }
+}
+
+void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+                         int32_t vertex_offset, uint32_t)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g) || g->index_buffer == 0 || !prepare_draw(g))
+        return;
+    if (g->shadow.element_buffer != g->index_buffer->serial) {
+        g_gl.glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g->index_buffer->name);
+        g->shadow.element_buffer = g->index_buffer->serial;
+    }
+    const uintptr_t offset = g->index_offset + (uintptr_t)first_index * g->index_size;
+    profile_draw(g, index_count * (instance_count != 0 ? instance_count : 1u));
+    if (tracing(g))
+        trace_draw(g, "indexed", index_count, vertex_offset);
+    if (g->profile.level == 2 || g->profile.level == 3)
+        profile_index_range(g, offset, index_count);
+    const double call = g->profile.level >= 2 ? now_ms() : 0.0;
+    s_occlusion_stats *const occlusion = g->occlusion;
+    const bool counted = occlusion != 0 && g->state.depth_test && !g->state.depth_write && g->rendering_width >= 400 &&
+                         occlusion->used < k_occlusion_queries;
+    if (counted)
+        g_gl.glBeginQuery(GL_ANY_SAMPLES_PASSED, occlusion->queries[occlusion->used]);
+    g_gl.glDrawElementsInstancedBaseVertex(gl_topology(g->state.topology), (GLsizei)index_count, g->index_type,
+                                           (const void *)offset, (GLsizei)(instance_count != 0 ? instance_count : 1u),
+                                           vertex_offset);
+    if (counted) {
+        g_gl.glEndQuery(GL_ANY_SAMPLES_PASSED);
+        occlusion->counts[occlusion->used++] = index_count * (instance_count != 0 ? instance_count : 1u);
+    }
+    profile_draw_call(g, call);
+}
+
+void op_cmd_dispatch(s_gpu_backend *gpu, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "compute dispatch");
+    const s_pipeline *p = g->pipeline;
+    if (!cmd_enter(g) || p == 0 || p->program == 0 || p->program->name == 0)
+        return;
+    if (g->shadow.program != p->program->name || !g->shadow.valid) {
+        g_gl.glUseProgram(p->program->name);
+        g->shadow.program = p->program->name;
+    }
+    bind_blocks(g);
+    bind_buffers(g, p->program);
+    bind_units(g, p->program);
+    g_gl.glDispatchCompute(groups_x, groups_y, groups_z);
+}
+
+void op_cmd_memory_barrier(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (cmd_enter(g))
+        g_gl.glMemoryBarrier(GL_ALL_BARRIER_BITS);
+}
+
+void op_cmd_copy_buffer(s_gpu_backend *gpu, s_gpu_buffer *source, uint32_t source_offset, s_gpu_buffer *destination,
+                        uint32_t destination_offset, uint32_t size)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "copy buffer");
+    if (!cmd_enter(g))
+        return;
+    g_gl.glBindBuffer(GL_COPY_READ_BUFFER, buffer_of(source)->name);
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, buffer_of(destination)->name);
+    g_gl.glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, source_offset, destination_offset, size);
+    g_gl.glBindBuffer(GL_COPY_READ_BUFFER, 0);
+    g_gl.glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
+}
+
+void op_cmd_copy_buffer_to_image(s_gpu_backend *gpu, s_gpu_buffer *buffer_handle, uint32_t offset, uint32_t row_length,
+                                 s_gpu_image *image_handle, uint32_t width, uint32_t height)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "copy buffer to image");
+    s_buffer *buffer = buffer_of(buffer_handle);
+    s_image *image = image_of(image_handle);
+    if (!cmd_enter(g) || !ensure_storage(g, image))
+        return;
+    if (image->level_offset != 0) {
+        LOG_ONCE("a buffer copy into a texture whose top levels are not stored is not done\n");
+        return;
+    }
+    const s_gl_format &f = image->format;
+    const uint32_t columns = row_length != 0 ? row_length : width;
+    const uint32_t row_pitch = (columns + image->block_size - 1u) / image->block_size * image->source_bytes;
+    set_unit(g, 0);
+    g_gl.glBindTexture(image->target, image->name);
+    g->shadow.texture[0] = 0;
+    if (f.conversion == k_convert_none) {
+        g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer->name);
+        g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)columns);
+        upload_slice(image, 0, 0, width, height, (const void *)(uintptr_t)offset);
+        g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    } else if (buffer->mapped != 0) {
+        // conversions read the texels on the CPU: the frontend wrote them before recording this
+        if (uint8_t *converted = scratch(converted_size(f, width, height))) {
+            convert_slice(f, image->source_bytes, buffer->mapped + offset, row_pitch, width, height, converted);
+            upload_slice(image, 0, 0, width, height, converted);
+            scratch_done();
+        }
+    } else {
+        LOG_ONCE("a %s copy from GPU memory needs a conversion: not done\n", gpu_format_name(image->desc.format));
+    }
+    g_gl.glBindTexture(image->target, 0);
+}
+
+// glReadPixels' format and type for an image's texels as the frontend lays them out; false when GL cannot read them.
+bool read_format(const s_gles *g, const s_image *image, GLenum *format, GLenum *type)
+{
+    const s_gl_format &f = image->format;
+    if (f.cls == k_class_depth || is_bc(f.conversion) || f.conversion == k_convert_zero ||
+        f.conversion == k_convert_a1r5g5b5 || f.conversion == k_convert_norm16 || f.conversion == k_convert_snorm16)
+        return false;
+    if (f.conversion == k_convert_swap_rb8) {
+        if (!g->bgra_read || f.cls != k_class_float)
+            return false;
+        *format = GL_BGRA_EXT;
+        *type = GL_UNSIGNED_BYTE;
+        return true;
+    }
+    *format = f.format;
+    *type = f.type;
+    return true;
+}
+
+void read_pixels(s_gles *g, s_image *image, uint32_t level, uint32_t layer, int32_t x, int32_t y, uint32_t width,
+                 uint32_t height, s_buffer *buffer, uint32_t offset)
+{
+    GLenum format = 0, type = 0;
+    if (!ensure_storage(g, image) || image->level_offset != 0)
+        return;
+    if (!read_format(g, image, &format, &type)) {
+        LOG_ONCE("%s images are not read back yet\n", gpu_format_name(image->desc.format));
+        return;
+    }
+    bind_scratch(g, GL_READ_FRAMEBUFFER, image, level, layer);
+    g_gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, buffer->name);
+    g_gl.glPixelStorei(GL_PACK_ROW_LENGTH, (GLint)width);
+    g_gl.glReadPixels(x, y, (GLsizei)width, (GLsizei)height, format, type, (void *)(uintptr_t)offset);
+    g_gl.glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    g_gl.glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+}
+
+void op_cmd_copy_image_to_buffer(s_gpu_backend *gpu, s_gpu_image *image, uint32_t level, uint32_t layer, int32_t x,
+                                 int32_t y, uint32_t width, uint32_t height, s_gpu_buffer *buffer, uint32_t offset)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "copy image to buffer");
+    if (!cmd_enter(g))
+        return;
+    read_pixels(g, image_of(image), level, layer, x, y, width, height, buffer_of(buffer), offset);
+}
+
+void op_cmd_readback(s_gpu_backend *gpu, s_gpu_render_target *target)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "readback");
+    s_render_target *t = (s_render_target *)target;
+    if (!cmd_enter(g))
+        return;
+    read_pixels(g, t->color, 0, 0, 0, 0, t->width, t->height, t->readback, 0);
+}
+
+void op_cmd_checkpoint(s_gpu_backend *, const void *) {}
+
+// ---- operations: the helper passes ----
+// The frontend's compute helpers (helper_binding.hlsli's edram_7e3, pwl_convert, depth_pack, display_gamma,
+// resolve_scale, resolve_downscale) as fragment passes: a full-screen triangle into the destination (a color target),
+// the source read with texelFetch at the fragment's position. A tile-based GPU prefers this to compute, and GLES image
+// stores lack formats the destinations have (RGB10_A2).
+
+enum e_helper {
+    k_helper_7e3,
+    k_helper_pwl_decode,
+    k_helper_pwl_encode,
+    k_helper_depth_unorm24,
+    k_helper_depth_20e4,
+    k_helper_stencil,
+    k_helper_gamma,
+    k_helper_scale,
+    k_helper_downscale,
+    k_helper_copy,
+    k_helper_count,
+};
+
+const char *const k_helper_vertex =
+    "#version 320 es\n"
+    "void main() { gl_Position = vec4(float((gl_VertexID & 1) << 2) - 1.0, float((gl_VertexID & 2) << 1) - 1.0, 0.0, 1.0); }\n";
+
+const char *const k_helper_prefix =
+    "#version 320 es\n"
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "layout(location = 0) out highp vec4 o_color;\n";
+
+const char *const k_helper_7e3_function =
+    "uint float_to_7e3(float value) {\n"
+    "    uint bits = floatBitsToUint(min(max(value, 0.0), 31.875));\n"
+    "    if (bits < 0x3e800000u) bits = ((bits & 0x7fffffu) | 0x800000u) >> min(125u - (bits >> 23), 24u);\n"
+    "    else bits -= 124u << 23;\n"
+    "    return ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16) & 0x3ffu;\n"
+    "}\n";
+
+const char *const k_helper_bodies[k_helper_count] = {
+    // 7e3: a float image standing for a 2_10_10_10_FLOAT target, as 2_10_10_10 bits
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "void main() {\n"
+    "    vec4 c = texelFetch(u_source, ivec2(gl_FragCoord.xy), 0);\n"
+    "    o_color = vec4(vec3(uvec3(float_to_7e3(c.r), float_to_7e3(c.g), float_to_7e3(c.b))) / 1023.0, clamp(c.a, 0.0, 1.0));\n"
+    "}\n",
+    // PWL degamma
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "float pwl_to_linear(float gamma) {\n"
+    "    gamma = clamp(gamma, 0.0, 1.0);\n"
+    "    float scale, offset;\n"
+    "    if (gamma >= 96.0 / 255.0) {\n"
+    "        if (gamma >= 192.0 / 255.0) { scale = 8.0 / 1024.0; offset = -1024.0; } else { scale = 4.0 / 1024.0; offset = -256.0; }\n"
+    "    } else {\n"
+    "        if (gamma >= 64.0 / 255.0) { scale = 2.0 / 1024.0; offset = -64.0; } else { scale = 1.0 / 1024.0; offset = 0.0; }\n"
+    "    }\n"
+    "    float value = gamma * ((255.0 * 1024.0) * scale) + offset;\n"
+    "    value += trunc(value * scale);\n"
+    "    return value * (1.0 / 1023.0);\n"
+    "}\n"
+    "void main() {\n"
+    "    ivec2 at = ivec2(gl_FragCoord.xy);\n"
+    "    if (any(greaterThanEqual(at, textureSize(u_source, 0)))) discard;\n"
+    "    vec4 c = texelFetch(u_source, at, 0);\n"
+    "    o_color = vec4(pwl_to_linear(c.r), pwl_to_linear(c.g), pwl_to_linear(c.b), c.a);\n"
+    "}\n",
+    // PWL encode
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "float linear_to_pwl(float value) {\n"
+    "    value = clamp(value, 0.0, 1.0);\n"
+    "    float scale, offset;\n"
+    "    if (value >= 128.0 / 1023.0) {\n"
+    "        if (value >= 512.0 / 1023.0) { scale = 1023.0 / 8.0; offset = 128.0 / 255.0; } else { scale = 1023.0 / 4.0; offset = 64.0 / 255.0; }\n"
+    "    } else {\n"
+    "        if (value >= 64.0 / 1023.0) { scale = 1023.0 / 2.0; offset = 32.0 / 255.0; } else { scale = 1023.0; offset = 0.0; }\n"
+    "    }\n"
+    "    return trunc(value * scale + 1.0 / 64.0) * (1.0 / 255.0) + offset;\n"
+    "}\n"
+    "void main() {\n"
+    "    ivec2 at = ivec2(gl_FragCoord.xy);\n"
+    "    if (any(greaterThanEqual(at, textureSize(u_source, 0)))) discard;\n"
+    "    vec4 c = texelFetch(u_source, at, 0);\n"
+    "    o_color = vec4(linear_to_pwl(c.r), linear_to_pwl(c.g), linear_to_pwl(c.b), c.a);\n"
+    "}\n",
+    // depth as unorm24 into the 24_8 word's depth bytes (G, B, A)
+    "layout(binding = 0) uniform highp sampler2D u_depth;\n"
+    "void main() {\n"
+    "    float z = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;\n"
+    "    uint word = uint(clamp(z, 0.0, 1.0) * 16777215.0 + 0.5) << 8;\n"
+    "    o_color = vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) / 255.0;\n"
+    "}\n",
+    // depth as 20e4
+    "layout(binding = 0) uniform highp sampler2D u_depth;\n"
+    "uint float32_to_20e4(uint f) {\n"
+    "    f = min(f <= 0x7fffffffu ? f : 0u, 0x3ffffff8u);\n"
+    "    uint denormalized = ((f & 0x7fffffu) | 0x800000u) >> min(113u - (f >> 23u), 24u);\n"
+    "    uint f24 = f < 0x38800000u ? denormalized : f + 0xc8000000u;\n"
+    "    f24 += 3u + ((f24 >> 3u) & 1u);\n"
+    "    return (f24 >> 3u) & 0xffffffu;\n"
+    "}\n"
+    "void main() {\n"
+    "    float z = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;\n"
+    "    uint word = float32_to_20e4(floatBitsToUint(z)) << 8;\n"
+    "    o_color = vec4((uvec4(word) >> uvec4(0u, 8u, 16u, 24u)) & 0xffu) / 255.0;\n"
+    "}\n",
+    // stencil into the word's low byte (R)
+    "layout(binding = 0) uniform highp usampler2D u_stencil;\n"
+    "void main() {\n"
+    "    uint s = texelFetch(u_stencil, ivec2(gl_FragCoord.xy), 0).r;\n"
+    "    o_color = vec4(float(s & 0xffu) / 255.0, 0.0, 0.0, 0.0);\n"
+    "}\n",
+    // display gamma (display_gamma.hlsl)
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "layout(std140, binding = 0) uniform ramp { uvec4 header; uvec4 table[256]; };\n"
+    "float apply_pwl(uint value, uint segment) {\n"
+    "    uint base = (segment & 0xffffu) >> 6, delta = segment >> 22;\n"
+    "    return clamp((float(base) + float((value & 7u) * delta) * (1.0 / 8.0)) * (1.0 / 1023.0), 0.0, 1.0);\n"
+    "}\n"
+    "float apply_table(uint word) { return float(word >> 6) * (1.0 / 1023.0); }\n"
+    "void main() {\n"
+    "    vec3 raw = texelFetch(u_source, ivec2(gl_FragCoord.xy), 0).rgb;\n"
+    "    vec3 o;\n"
+    "    uvec3 v;\n"
+    "    if (header.y != 0u) {\n"
+    "        v = uvec3(float_to_7e3(raw.r), float_to_7e3(raw.g), float_to_7e3(raw.b));\n"
+    "        if (header.x == 1u) v = uvec3(vec3(v) * (255.0 / 1023.0) + 0.5);\n"
+    "        else if (header.x != 2u) { o_color = vec4(vec3(v) / 1023.0, 1.0); return; }\n"
+    "    } else {\n"
+    "        vec3 c = clamp(raw, 0.0, 1.0);\n"
+    "        if (header.x == 2u) v = uvec3(c * 1023.0 + 0.5);\n"
+    "        else if (header.x == 1u) v = uvec3(c * 255.0 + 0.5);\n"
+    "        else { o_color = vec4(c, 1.0); return; }\n"
+    "    }\n"
+    "    if (header.x == 2u) o = vec3(apply_pwl(v.r, table[v.r >> 3].x), apply_pwl(v.g, table[v.g >> 3].y), apply_pwl(v.b, table[v.b >> 3].z));\n"
+    "    else o = vec3(apply_table(table[v.r].x), apply_table(table[v.g].y), apply_table(table[v.b].z));\n"
+    "    o_color = vec4(o, 1.0);\n"
+    "}\n",
+    // a resolve's exponent bias over a rectangle (resolve_scale.hlsl)
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "layout(std140, binding = 0) uniform parameters { ivec4 rect; vec4 scale; };\n"
+    "void main() {\n"
+    "    ivec2 at = ivec2(gl_FragCoord.xy);\n"
+    "    if (any(lessThan(at, rect.xy)) || any(greaterThanEqual(at, rect.xy + rect.zw))) discard;\n"
+    "    vec4 v = texelFetch(u_source, at, 0) * scale.x;\n"
+    "    o_color = scale.y != 0.0 ? clamp(v, scale.z, scale.w) : v;\n"
+    "}\n",
+    // N x N box downscale (resolve_downscale.hlsl): u_params.xy the destination's size
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "layout(location = 0) uniform highp uvec4 u_params;\n"
+    "void main() {\n"
+    "    ivec2 n = textureSize(u_source, 0) / ivec2(u_params.xy);\n"
+    "    ivec2 first = ivec2(gl_FragCoord.xy) * n;\n"
+    "    vec4 sum = vec4(0.0);\n"
+    "    for (int y = 0; y < n.y; y++)\n"
+    "        for (int x = 0; x < n.x; x++)\n"
+    "            sum += texelFetch(u_source, first + ivec2(x, y), 0);\n"
+    "    o_color = sum / float(max(n.x * n.y, 1));\n"
+    "}\n",
+    // copy (copy_pass): the source texel at the fragment's position + u_params.xy (an int offset, as uint bits)
+    "layout(binding = 0) uniform highp sampler2D u_source;\n"
+    "layout(location = 0) uniform highp uvec4 u_params;\n"
+    "void main() { o_color = texelFetch(u_source, ivec2(gl_FragCoord.xy) + ivec2(u_params.xy), 0); }\n",
+};
+
+// A helper's program, made on first use (the recording thread). 0 when it does not compile (logged once).
+GLuint helper_program(s_gles *g, uint32_t helper)
+{
+    if (g->helper_programs[helper] != 0 || g->helper_failed[helper])
+        return g->helper_programs[helper];
+    const GLuint vs = g_gl.glCreateShader(GL_VERTEX_SHADER), fs = g_gl.glCreateShader(GL_FRAGMENT_SHADER);
+    g_gl.glShaderSource(vs, 1, &k_helper_vertex, 0);
+    const bool seven = helper == k_helper_7e3 || helper == k_helper_gamma;
+    const char *parts[3] = { k_helper_prefix, seven ? k_helper_7e3_function : "", k_helper_bodies[helper] };
+    g_gl.glShaderSource(fs, 3, parts, 0);
+    g_gl.glCompileShader(vs);
+    g_gl.glCompileShader(fs);
+    const GLuint program = g_gl.glCreateProgram();
+    g_gl.glAttachShader(program, vs);
+    g_gl.glAttachShader(program, fs);
+    g_gl.glLinkProgram(program);
+    GLint linked = 0;
+    g_gl.glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char log[1024] = {};
+        g_gl.glGetShaderInfoLog(fs, sizeof(log) - 1, 0, log);
+        log_text("helper pass %u does not compile: %s\n", helper, log);
+        g_gl.glDeleteProgram(program);
+        g->helper_failed[helper] = 1;
+    } else {
+        g->helper_programs[helper] = program;
+    }
+    g_gl.glDeleteShader(vs);
+    g_gl.glDeleteShader(fs);
+    return g->helper_programs[helper];
+}
+
+// The source's texels as stored (helpers read raw values): its texture's swizzle back to identity.
+void identity_swizzle(s_image *image)
+{
+    static const GLint k_identity[4] = { GL_RED, GL_GREEN, GL_BLUE, GL_ALPHA };
+    static const GLenum k_swizzle[4] = { GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
+                                         GL_TEXTURE_SWIZZLE_A };
+    for (uint32_t c = 0; c < 4; c++)
+        if (image->bound_swizzle[c] != k_identity[c]) {
+            g_gl.glTexParameteri(image->target, k_swizzle[c], k_identity[c]);
+            image->bound_swizzle[c] = k_identity[c];
+        }
+}
+
+// One helper pass: `source` (level 0) read at each fragment of `destination` (level 0); `mask` the color channels
+// written; `ubo` (binding 0) or `params` (uniform location 0) when the helper takes them. false: nothing was drawn.
+bool helper_pass(s_gles *g, uint32_t helper, s_image *source, s_image *destination, uint32_t mask, s_buffer *ubo,
+                 uint32_t ubo_offset, uint32_t ubo_size, const uint32_t *params)
+{
+    if (!cmd_enter(g) || source == 0 || destination == 0 || !ensure_storage(g, source) ||
+        !ensure_storage(g, destination) || source->level_offset != 0 || destination->level_offset != 0)
+        return false;
+    const GLuint program = helper_program(g, helper);
+    if (program == 0)
+        return false;
+    static const char *const k_names[k_helper_count] = { "7e3", "pwl decode", "pwl encode", "depth unorm24",
+                                                         "depth 20e4", "stencil", "gamma", "scale", "downscale",
+                                                         "copy" };
+    const int resume = profile_begin(g, 1, "helper %s %ux%u", helper < k_helper_count ? k_names[helper] : "?",
+                                     destination->desc.width, destination->desc.height);
+    s_shadow &sh = g->shadow;
+    bind_scratch(g, GL_DRAW_FRAMEBUFFER, destination, 0, 0);
+    if (g_gl.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        LOG_ONCE("helper pass %u: %s cannot be rendered to\n", helper, gpu_format_name(destination->desc.format));
+        profile_end(g, resume);
+        return false;
+    }
+    if ((mask & 15u) == 15u) {
+        // every texel is written: the tiler need not load the old ones first
+        const GLenum color = GL_COLOR_ATTACHMENT0;
+        g_gl.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &color);
+    }
+    g_gl.glViewport(0, 0, (GLsizei)destination->desc.width, (GLsizei)destination->desc.height);
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    g_gl.glDisable(GL_DEPTH_TEST);
+    g_gl.glDisable(GL_STENCIL_TEST);
+    g_gl.glDisable(GL_CULL_FACE);
+    g_gl.glDisable(GL_POLYGON_OFFSET_FILL);
+    g_gl.glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    g_gl.glDisablei(GL_BLEND, 0);
+    g_gl.glColorMaski(0, (mask & 1u) != 0, (mask & 2u) != 0, (mask & 4u) != 0, (mask & 8u) != 0);
+    g_gl.glUseProgram(program);
+    sh.program = program;
+    set_unit(g, 0);
+    g_gl.glBindTexture(source->target, source->name);
+    identity_swizzle(source);
+    g_gl.glBindSampler(0, g->helper_sampler);
+    sh.texture[0] = 0;
+    sh.sampler[0] = g->helper_sampler;
+    if (ubo != 0) {
+        g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo->name, ubo_offset, ubo_size);
+        sh.ubo[0] = 0;
+    }
+    if (params != 0)
+        g_gl.glUniform4uiv(0, 1, params);
+    g_gl.glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 1);
+    sh.valid = false;
+    if (tracing(g))
+        log_text("trace helper %u: %s %ux%u -> %s %ux%u\n", helper, gpu_format_name(source->desc.format),
+                 source->desc.width, source->desc.height, gpu_format_name(destination->desc.format),
+                 destination->desc.width, destination->desc.height);
+    profile_end(g, resume);
+    return true;
+}
+
+// HALO3_GLES_RENAME: before a copy replaces all of `image`, make another of its textures current, one whose last
+// reader is a finished frame (a new one while there are fewer than k_image_renames). One-level 2D images only.
+void rename_image(s_gles *g, s_image *image)
+{
+    if (!g->rename || image->target != GL_TEXTURE_2D || image->desc.mip_levels != 1 || image->level_offset != 0)
+        return;
+    if (image->renames == 0) {
+        image->renames = (s_rename *)calloc(k_image_renames, sizeof(s_rename));
+        if (image->renames == 0)
+            return;
+        image->renames[0].name = image->name;
+        image->renames[0].serial = image->serial;
+        image->rename_count = 1;
+        image->rename_current = 0;
+    }
+    s_rename *const r = image->renames;
+    r[image->rename_current].frame = g->frame_serial; // read up to this copy, in this frame at the latest
+    uint32_t pick = image->rename_count;
+    for (uint32_t i = 0; i < image->rename_count; i++)
+        if (i != image->rename_current && (int32_t)(r[i].frame - g->completed_serial) <= 0) {
+            pick = i;
+            break;
+        }
+    if (pick == image->rename_count) {
+        if (image->rename_count == k_image_renames)
+            return; // all in flight: the driver waits, as without renaming
+        GLuint name = 0;
+        g_gl.glGenTextures(1, &name);
+        g_gl.glBindTexture(GL_TEXTURE_2D, name);
+        g_gl.glTexStorage2D(GL_TEXTURE_2D, 1, image->format.internal, (GLsizei)image->desc.width,
+                            (GLsizei)image->desc.height);
+        g_gl.glBindTexture(GL_TEXTURE_2D, 0);
+        forget_active_texture(g);
+        r[pick].name = name;
+        r[pick].serial = __atomic_add_fetch(&g->object_serial, 1u, __ATOMIC_RELAXED);
+        image->rename_count++;
+        image->bytes += image->level0_bytes;
+    }
+    image->rename_current = pick;
+    image->name = r[pick].name;
+    image->serial = r[pick].serial;
+    memset(image->bound_swizzle, 0xff, sizeof(image->bound_swizzle)); // unknown: the next bind sets it
+}
+
+// A same-size rectangle copy of a 2D color image as a pass (k_helper_copy): glCopyImageSubData and glBlitFramebuffer
+// both wait on the CPU for the GPU to finish the source on the Mali (~5.6 ms per resolve at 480x270, 18 a frame, the
+// recording thread blocked), a pass that samples it is a render-to-texture dependency the GPU orders by itself.
+// false: not done (the caller copies otherwise).
+bool copy_pass(s_gles *g, s_image *source, int32_t sx, int32_t sy, uint32_t width, uint32_t height, s_image *destination,
+               uint32_t level, uint32_t layer, int32_t dx, int32_t dy)
+{
+    if (source->target != GL_TEXTURE_2D || source->format.cls != k_class_float || source->level_offset != 0)
+        return false;
+    const GLuint program = helper_program(g, k_helper_copy);
+    if (program == 0)
+        return false;
+    s_shadow &sh = g->shadow;
+    // (where a copy blocks, at profile level 5: each step's time summed over 540 copies, about 30 frames)
+    const bool timed = g->profile.level == 5;
+    const double t0 = timed ? now_ms() : 0.0;
+    const uint32_t level_w = destination->desc.width >> level != 0 ? destination->desc.width >> level : 1u;
+    const uint32_t level_h = destination->desc.height >> level != 0 ? destination->desc.height >> level : 1u;
+    const bool whole = dx == 0 && dy == 0 && width >= level_w && height >= level_h;
+    if (whole && level == 0 && layer == 0 && destination != source)
+        rename_image(g, destination);
+    bind_scratch(g, GL_DRAW_FRAMEBUFFER, destination, level, layer);
+    const double t1 = timed ? now_ms() : 0.0;
+    if (g_gl.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return false;
+    const double t2 = timed ? now_ms() : 0.0;
+    struct s_copy_timer {
+        bool on;
+        double t0, t1, t2, t3, t4;
+        ~s_copy_timer()
+        {
+            static double sums[5];
+            static uint32_t copies;
+            if (!on)
+                return;
+            const double t5 = now_ms();
+            sums[0] += t1 - t0;
+            sums[1] += t2 - t1;
+            sums[2] += t3 - t2;
+            sums[3] += t4 - t3;
+            sums[4] += t5 - t4;
+            if (++copies == 540) {
+                log_text("copy_pass ms per copy: bind %.3f, check %.3f, invalidate+state %.3f, texture %.3f, draw %.3f\n",
+                         sums[0] / copies, sums[1] / copies, sums[2] / copies, sums[3] / copies, sums[4] / copies);
+                memset(sums, 0, sizeof(sums));
+                copies = 0;
+            }
+        }
+    } timer = { timed, t0, t1, t2, 0.0, 0.0 };
+    if (whole) {
+        const GLenum color = GL_COLOR_ATTACHMENT0; // every texel written: nothing to load first
+        g_gl.glInvalidateFramebuffer(GL_DRAW_FRAMEBUFFER, 1, &color);
+    }
+    g_gl.glViewport(dx, dy, (GLsizei)width, (GLsizei)height);
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    g_gl.glDisable(GL_DEPTH_TEST);
+    g_gl.glDisable(GL_STENCIL_TEST);
+    g_gl.glDisable(GL_CULL_FACE);
+    g_gl.glDisable(GL_POLYGON_OFFSET_FILL);
+    g_gl.glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    g_gl.glDisablei(GL_BLEND, 0);
+    g_gl.glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    g_gl.glUseProgram(program);
+    sh.program = program;
+    timer.t3 = timed ? now_ms() : 0.0;
+    set_unit(g, 0);
+    g_gl.glBindTexture(GL_TEXTURE_2D, source->name);
+    identity_swizzle(source);
+    g_gl.glBindSampler(0, g->helper_sampler);
+    sh.texture[0] = 0;
+    sh.sampler[0] = g->helper_sampler;
+    const uint32_t params[4] = { (uint32_t)(sx - dx), (uint32_t)(sy - dy), 0u, 0u };
+    g_gl.glUniform4uiv(0, 1, params);
+    timer.t4 = timed ? now_ms() : 0.0;
+    g_gl.glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 1);
+    sh.valid = false;
+    return true;
+}
+
+void op_cmd_reinterpret_7e3(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
+{
+    helper_pass(self_of(gpu), k_helper_7e3, image_of(source), image_of(destination), 15u, 0, 0, 0, 0);
+}
+
+uint32_t op_cmd_convert_pwl(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, uint32_t encode)
+{
+    return helper_pass(self_of(gpu), encode ? k_helper_pwl_encode : k_helper_pwl_decode, image_of(source),
+                       image_of(destination), 15u, 0, 0, 0, 0);
+}
+
+uint32_t op_cmd_downscale_image(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination)
+{
+    const s_image *d = image_of(destination);
+    const uint32_t params[4] = { d != 0 ? d->desc.width : 1u, d != 0 ? d->desc.height : 1u, 0, 0 };
+    return helper_pass(self_of(gpu), k_helper_downscale, image_of(source), image_of(destination), 15u, 0, 0, 0, params);
+}
+
+uint32_t op_cmd_pack_depth_stencil(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                   uint32_t float_depth)
+{
+    s_gles *g = self_of(gpu);
+    s_image *depth = image_of(source);
+    if (!helper_pass(g, float_depth ? k_helper_depth_20e4 : k_helper_depth_unorm24, depth, image_of(destination),
+                     14u, 0, 0, 0, 0))
+        return 0;
+    if (depth->format.format != GL_DEPTH_STENCIL)
+        return 1;
+    // the stencil byte: the same texture read as its stencil (the unit's texture is the depth image now)
+    g_gl.glTexParameteri(depth->target, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+    helper_pass(g, k_helper_stencil, depth, image_of(destination), 1u, 0, 0, 0, 0);
+    set_unit(g, 0);
+    g_gl.glBindTexture(depth->target, depth->name);
+    g_gl.glTexParameteri(depth->target, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+    return 1;
+}
+
+void op_cmd_apply_display_gamma(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination, s_gpu_buffer *ramp,
+                                uint32_t ramp_offset)
+{
+    helper_pass(self_of(gpu), k_helper_gamma, image_of(source), image_of(destination), 15u, buffer_of(ramp),
+                ramp_offset, GPU_DISPLAY_GAMMA_RAMP_SIZE, 0);
+}
+
+uint32_t op_cmd_scale_image_rect(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_image *destination,
+                                 s_gpu_buffer *parameters, uint32_t parameters_offset, uint32_t, uint32_t)
+{
+    return helper_pass(self_of(gpu), k_helper_scale, image_of(source), image_of(destination), 15u,
+                       buffer_of(parameters), parameters_offset, GPU_SCALE_IMAGE_PARAMETERS_SIZE, 0);
+}
+
+// ---- operations: occlusion queries ----
+// GLES counts no samples: a query says whether any passed (GL_ANY_SAMPLES_PASSED_CONSERVATIVE), reported as one.
+
+int op_occlusion_begin(s_gpu_backend *gpu, uint32_t *out_serial, uint32_t *out_record)
+{
+    s_gles *g = self_of(gpu);
+    if (!cmd_enter(g) || !g->recording || g->occlusion_active)
+        return 0;
+    s_frame &frame = g->frames[g->frame_slot];
+    if (frame.query_count >= k_occlusion_records)
+        return 0;
+    GLuint &query = frame.queries[frame.query_count];
+    if (query == 0)
+        g_gl.glGenQueries(1, &query);
+    g_gl.glBeginQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE, query);
+    if (tracing(g))
+        log_text("trace occlusion query %u begins\n", frame.query_count);
+    g->occlusion_active = 1;
+    *out_serial = frame.serial;
+    *out_record = frame.query_count++;
+    return 1;
+}
+
+void op_occlusion_end(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (!g->occlusion_active || !cmd_enter(g))
+        return;
+    g_gl.glEndQuery(GL_ANY_SAMPLES_PASSED_CONSERVATIVE);
+    g->occlusion_active = 0;
+}
+
+int op_occlusion_result(s_gpu_backend *gpu, uint32_t serial, uint32_t record, uint64_t *out_samples)
+{
+    s_gles *g = self_of(gpu);
+    *out_samples = 0;
+    const s_frame &frame = g->frames[serial % g->frames_in_flight];
+    if (frame.serial != serial || record >= frame.query_count || frame.queries[record] == 0)
+        return 1; // too old to know
+    if (!on_cmd_thread(g))
+        return 0; // queries are the recording context's
+    if (g->recording && serial == g->frame_serial)
+        return 0;
+    // (not ready: no flush, its frame was flushed when it ended; a flush now would split this frame's pass)
+    GLuint available = 0;
+    g_gl.glGetQueryObjectuiv(frame.queries[record], GL_QUERY_RESULT_AVAILABLE, &available);
+    if (!available)
+        return 0;
+    GLuint passed = 0;
+    g_gl.glGetQueryObjectuiv(frame.queries[record], GL_QUERY_RESULT, &passed);
+    *out_samples = passed != 0 ? 1u : 0u;
+    return 1;
+}
+
+// ---- operations: presentation ----
+
+gpu_result op_surface_create(s_gpu_backend *gpu, uint32_t window_system, void *, uintptr_t window)
+{
+    s_gles *g = self_of(gpu);
+    if (window_system == k_gpu_window_system_none || window_system == k_gpu_window_system_headless || window == 0)
+        return k_gpu_unsupported;
+    if (g->window_surface != EGL_NO_SURFACE)
+        return k_gpu_ok;
+    g->window_surface = g_gl.eglCreateWindowSurface(g->display, g->config, (EGLNativeWindowType)window, 0);
+    if (g->window_surface == EGL_NO_SURFACE) {
+        log_text("eglCreateWindowSurface failed (0x%x)\n", g_gl.eglGetError());
+        return k_gpu_surface_lost;
+    }
+    g->window_system = window_system;
+    return k_gpu_ok;
+}
+
+void op_surface_destroy(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (g->window_surface == EGL_NO_SURFACE)
+        return;
+    if (g->window_context != EGL_NO_CONTEXT && t_context.context == g->window_context)
+        g_gl.eglMakeCurrent(g->display, t_context.surface, t_context.surface, t_context.context);
+    g_gl.eglDestroySurface(g->display, g->window_surface);
+    g->window_surface = EGL_NO_SURFACE;
+    g->window_context = EGL_NO_CONTEXT;
+}
+
+gpu_result op_swapchain_create(s_gpu_backend *gpu, uint32_t width, uint32_t height, uint32_t vsync)
+{
+    s_gles *g = self_of(gpu);
+    if (g->window_surface == EGL_NO_SURFACE)
+        return k_gpu_surface_lost;
+    g->swapchain_width = width;
+    g->swapchain_height = height;
+    g->swap_interval = vsync ? 1u : 0u;
+    g->window_context = EGL_NO_CONTEXT; // made current (and its interval set) by the next blit
+    return k_gpu_ok;
+}
+
+void op_swapchain_destroy(s_gpu_backend *) {}
+
+gpu_result op_swapchain_acquire(s_gpu_backend *gpu, uint32_t *out_image_index)
+{
+    if (out_image_index != 0)
+        *out_image_index = 0;
+    return self_of(gpu)->window_surface != EGL_NO_SURFACE ? k_gpu_ok : k_gpu_surface_lost;
+}
+
+void op_cmd_blit_to_swapchain(s_gpu_backend *gpu, s_gpu_render_target *target)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "present: blit to the window");
+    s_render_target *t = (s_render_target *)target;
+    if (!cmd_enter(g) || g->window_surface == EGL_NO_SURFACE || t == 0)
+        return;
+    if (g->window_context != t_context.context) {
+        if (!g_gl.eglMakeCurrent(g->display, g->window_surface, g->window_surface, t_context.context)) {
+            LOG_ONCE("the window surface cannot be made current on the recording thread (0x%x)\n", g_gl.eglGetError());
+            return;
+        }
+        g_gl.eglSwapInterval(g->display, (EGLint)g->swap_interval);
+        g->window_context = t_context.context;
+    }
+    EGLint sw = (EGLint)g->swapchain_width, sh = (EGLint)g->swapchain_height;
+    g_gl.eglQuerySurface(g->display, g->window_surface, EGL_WIDTH, &sw);
+    g_gl.eglQuerySurface(g->display, g->window_surface, EGL_HEIGHT, &sh);
+    bind_draw_framebuffer(g, 0);
+    g->shadow.valid = false;
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    g_gl.glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    g_gl.glViewport(0, 0, sw, sh);
+    const float black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    g_gl.glClearBufferfv(GL_COLOR, 0, black);
+    // letterboxed, aspect kept; the image's row 0 (its top) goes to the window's top, GL's last row
+    int32_t w = sw, h = (int32_t)((int64_t)sw * t->height / (t->width != 0 ? t->width : 1u));
+    if (h > sh) {
+        h = sh;
+        w = (int32_t)((int64_t)sh * t->width / (t->height != 0 ? t->height : 1u));
+    }
+    const int32_t x0 = (sw - w) / 2, y0 = (sh - h) / 2;
+    bind_scratch(g, GL_READ_FRAMEBUFFER, t->color, 0, 0);
+    g_gl.glBlitFramebuffer(0, 0, (GLint)t->width, (GLint)t->height, x0, y0 + h, x0 + w, y0, GL_COLOR_BUFFER_BIT,
+                           GL_LINEAR);
+}
+
+gpu_result op_swapchain_present(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    s_profile_scope profile(g, "present: swap");
+    if (g->window_surface == EGL_NO_SURFACE)
+        return k_gpu_surface_lost;
+    if (g->window_context != t_context.context || t_context.gpu != g)
+        return k_gpu_ok; // nothing was blitted on this thread
+    if (!g_gl.eglSwapBuffers(g->display, g->window_surface)) {
+        LOG_ONCE("eglSwapBuffers failed (0x%x)\n", g_gl.eglGetError());
+        return k_gpu_surface_lost;
+    }
+    return k_gpu_ok;
+}
+
+const s_gpu_backend_ops k_ops = {
+    op_destroy,
+    op_wait_idle,
+    op_get_pipeline_cache,
+    op_pipelines_created,
+    op_frame_index,
+    op_view_epoch,
+    op_get_stats,
+    op_rendering,
+    op_occlusion_active,
+    op_set_checkpoint_describe,
+    op_format_storage,
+    op_format_blendable_filterable,
+    op_buffer_create,
+    op_buffer_destroy,
+    op_buffer_retire,
+    op_buffer_mapped,
+    op_buffer_invalidate,
+    op_buffer_download,
+    op_buffer_upload,
+    op_buffer_device_address,
+    op_image_create,
+    op_image_destroy,
+    op_image_retire,
+    op_image_get_desc,
+    op_image_view,
+    op_image_sampled_view,
+    op_image_array_view,
+    op_image_swizzled_view,
+    op_image_upload,
+    op_sampler_create,
+    op_sampler_destroy,
+    op_pack_shader_module,
+    op_pack_xenos_module,
+    op_pack_release,
+    op_pack_graphics_pipeline,
+    op_pack_compute_pipeline,
+    op_xenos_layout,
+    op_graphics_pipeline_create_stages,
+    op_compute_pipeline_create_handle,
+    op_pipeline_adopt,
+    op_pipeline_destroy,
+    op_pipeline_bind_layout,
+    op_pipeline_vertex_streams,
+    op_pipeline_library_vertex_input,
+    op_pipeline_library_pre_rasterization,
+    op_pipeline_library_fragment_shader,
+    op_pipeline_library_fragment_output,
+    op_pipeline_library_destroy,
+    op_pipeline_link,
+    op_pipeline_link_handle,
+    op_pipeline_replace,
+    op_graphics_state_static_key,
+    op_bind_group_allocate,
+    op_bind_group_free,
+    op_bind_groups_reset_cached,
+    op_bind_write_buffer,
+    op_bind_write_image,
+    op_bind_write_sampler,
+    op_bind_write_textures,
+    op_frame_begin,
+    op_frame_end,
+    op_frame_wait,
+    op_render_target_create,
+    op_render_target_destroy,
+    op_render_target_get_info,
+    op_render_target_color_image,
+    op_render_target_read,
+    op_cmd_begin_rendering,
+    op_cmd_end_rendering,
+    op_cmd_clear_attachments,
+    op_cmd_copy_image,
+    op_cmd_copy_depth,
+    op_cmd_copy_rects,
+    op_cmd_set_viewport,
+    op_cmd_set_scissor,
+    op_cmd_bind_pipeline,
+    op_cmd_bind_group,
+    op_cmd_bind_group_pair,
+    op_cmd_bind_vertex_buffer,
+    op_cmd_bind_index_buffer,
+    op_cmd_xenos_bind_memory,
+    op_cmd_draw,
+    op_cmd_draw_indexed,
+    op_cmd_dispatch,
+    op_cmd_memory_barrier,
+    op_cmd_copy_buffer,
+    op_cmd_copy_buffer_to_image,
+    op_cmd_copy_image_to_buffer,
+    op_cmd_readback,
+    op_cmd_checkpoint,
+    op_cmd_reinterpret_7e3,
+    op_cmd_convert_pwl,
+    op_cmd_downscale_image,
+    op_cmd_pack_depth_stencil,
+    op_cmd_apply_display_gamma,
+    op_cmd_scale_image_rect,
+    op_occlusion_begin,
+    op_occlusion_end,
+    op_occlusion_result,
+    op_surface_create,
+    op_surface_destroy,
+    op_swapchain_create,
+    op_swapchain_destroy,
+    op_swapchain_acquire,
+    op_cmd_blit_to_swapchain,
+    op_swapchain_present,
+};
+static_assert(sizeof(k_ops) == 106 * sizeof(void *), "every operation of s_gpu_backend_ops");
+
+void op_destroy(s_gpu_backend *gpu)
+{
+    s_gles *g = self_of(gpu);
+    if (gl_enter(g)) {
+        g_gl.glFinish();
+        for (uint32_t i = 0; i < g->frames_in_flight; i++) {
+            wait_fence(g, g->frames[i]);
+            for (s_group *group = g->frames[i].groups; group != 0;) {
+                s_group *next = group->next;
+                free(group);
+                group = next;
+            }
+        }
+        g->completed_serial = g->frame_serial + 2u;
+        collect_retired(g);
+        for (s_program *p = g->programs; p != 0;) {
+            s_program *next = p->next;
+            free_program(p);
+            p = next;
+        }
+    }
+    op_surface_destroy(gpu);
+    for (s_group *group = g->free_groups; group != 0;) {
+        s_group *next = group->next;
+        free(group);
+        group = next;
+    }
+    for (uint32_t i = 0; i < g->cached_groups.count; i++)
+        free(g->cached_groups.items[i]);
+    g->cached_groups.release();
+    g->retired.release();
+    g->dead_images.release();
+    g_gl.eglMakeCurrent(g->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    t_context.gpu = 0;
+    t_context.context = EGL_NO_CONTEXT;
+    for (uint32_t i = 0; i < g->contexts.count; i++)
+        g_gl.eglDestroyContext(g->display, g->contexts.items[i]);
+    for (uint32_t i = 0; i < g->context_surfaces.count; i++)
+        if (g->context_surfaces.items[i] != EGL_NO_SURFACE)
+            g_gl.eglDestroySurface(g->display, g->context_surfaces.items[i]);
+    g->contexts.release();
+    g->context_surfaces.release();
+    free(g->modules);
+    if (g->program_list != 0)
+        fclose(g->program_list);
+    g->listed.release();
+    pthread_mutex_destroy(&g->lock);
+    free(g);
+}
+
+// ---- creation ----
+
+bool has_extension(const char *list, const char *name)
+{
+    if (list == 0)
+        return false;
+    const size_t n = strlen(name);
+    for (const char *p = strstr(list, name); p != 0; p = strstr(p + 1, name))
+        if ((p == list || p[-1] == ' ') && (p[n] == ' ' || p[n] == '\0'))
+            return true;
+    return false;
+}
+
+bool gl_has_extension(const char *name)
+{
+    GLint count = 0;
+    g_gl.glGetIntegerv(GL_NUM_EXTENSIONS, &count);
+    for (GLint i = 0; i < count; i++) {
+        const char *e = (const char *)g_gl.glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (e != 0 && strcmp(e, name) == 0)
+            return true;
+    }
+    return false;
+}
+
+EGLDisplay open_display(uint32_t window_system)
+{
+    const char *client = g_gl.eglQueryString(EGL_NO_DISPLAY, EGL_EXTENSIONS);
+    const bool headless = window_system == k_gpu_window_system_none || window_system == k_gpu_window_system_headless;
+    if (headless && g_gl.eglGetPlatformDisplayEXT != 0 && has_extension(client, "EGL_MESA_platform_surfaceless")) {
+        EGLDisplay d = g_gl.eglGetPlatformDisplayEXT(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, 0);
+        if (d != EGL_NO_DISPLAY)
+            return d;
+    }
+    return g_gl.eglGetDisplay(EGL_DEFAULT_DISPLAY);
+}
+
+bool choose_config(s_gles *g, bool window)
+{
+    const EGLint types[] = { window ? EGL_WINDOW_BIT | EGL_PBUFFER_BIT : EGL_PBUFFER_BIT, window ? EGL_WINDOW_BIT : 0,
+                             0 };
+    for (EGLint type : types) {
+        const EGLint with_type[] = { EGL_SURFACE_TYPE, type, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8,
+                                     EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
+        const EGLint without_type[] = { EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8,
+                                        EGL_BLUE_SIZE, 8, EGL_NONE };
+        EGLint n = 0;
+        if (g_gl.eglChooseConfig(g->display, type != 0 ? with_type : without_type, &g->config, 1, &n) && n > 0)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
+extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *info, s_gpu_backend **out_backend)
+{
+    *out_backend = 0;
+    const char *missing = 0;
+    if (!gles_load(&missing)) {
+        port_write_error("gles: OpenGL ES is not available (");
+        port_write_error(missing != 0 ? missing : "?");
+        port_write_error(")\n");
+        return k_gpu_unsupported;
+    }
+    s_gles *g = (s_gles *)calloc(1, sizeof(s_gles));
+    if (g == 0)
+        return k_gpu_out_of_memory;
+    pthread_mutex_init(&g->lock, 0);
+    pthread_mutex_init(&g->pack_lock, 0);
+    // A level load converts hundreds of MB of textures through short-lived buffers (the frontend's and the BC / ETC
+    // conversions here). glibc raises its mmap threshold after each large free, so later buffers of that size come
+    // from the arenas and stay there once freed: 350 MB of free arena memory killed the handheld's load. A fixed
+    // threshold (which also stops the raising) gives large buffers back at once. HALO3_GLES_MALLOC=0: glibc's default.
+    if (!(getenv("HALO3_GLES_MALLOC") != 0 && getenv("HALO3_GLES_MALLOC")[0] == '0')) {
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        mallopt(M_TRIM_THRESHOLD, 512 * 1024);
+    }
+    g->generation = ++g_generation;
+    const bool window = info->window_system != k_gpu_window_system_none &&
+                        info->window_system != k_gpu_window_system_headless;
+    g->display = open_display(info->window_system);
+    EGLint major = 0, minor = 0;
+    if (g->display == EGL_NO_DISPLAY || !g_gl.eglInitialize(g->display, &major, &minor)) {
+        log_text("no EGL display (0x%x)\n", g_gl.eglGetError());
+        free(g);
+        return k_gpu_unsupported;
+    }
+    g_gl.eglBindAPI(EGL_OPENGL_ES_API);
+    if (!choose_config(g, window)) {
+        log_text("no OpenGL ES 3 EGL config (0x%x)\n", g_gl.eglGetError());
+        free(g);
+        return k_gpu_unsupported;
+    }
+    g->surfaceless = has_extension(g_gl.eglQueryString(g->display, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context");
+    g->share_context = create_context(g, EGL_NO_CONTEXT);
+    if (g->share_context == EGL_NO_CONTEXT) {
+        log_text("no OpenGL ES 3.2 context (0x%x)\n", g_gl.eglGetError());
+        free(g);
+        return k_gpu_unsupported;
+    }
+    EGLSurface surface = EGL_NO_SURFACE;
+    if (!g->surfaceless) {
+        const EGLint size[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+        surface = g_gl.eglCreatePbufferSurface(g->display, g->config, size);
+    }
+    if (!g_gl.eglMakeCurrent(g->display, surface, surface, g->share_context)) {
+        log_text("eglMakeCurrent failed (0x%x)\n", g_gl.eglGetError());
+        g_gl.eglDestroyContext(g->display, g->share_context);
+        free(g);
+        return k_gpu_unsupported;
+    }
+    *g->contexts.push() = g->share_context;
+    *g->context_surfaces.push() = surface;
+    t_context.gpu = g;
+    t_context.generation = g->generation;
+    t_context.context = g->share_context;
+    t_context.surface = surface;
+    context_setup();
+
+    g->norm16 = gl_has_extension("GL_EXT_texture_norm16") && getenv("HALO3_GLES_NO_NORM16") == 0;
+    g->buffer_storage = g_gl.glBufferStorageEXT != 0;
+    g->bgra_read = gl_has_extension("GL_EXT_read_format_bgra");
+    g->anisotropy = gl_has_extension("GL_EXT_texture_filter_anisotropic");
+    if (g->anisotropy)
+        g_gl.glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &g->max_anisotropy);
+    if (!g->buffer_storage) {
+        log_text("GL_EXT_buffer_storage is missing (persistent mappings)\n");
+        op_destroy(&g->base);
+        return k_gpu_unsupported;
+    }
+    g->spirv_test = getenv("HALO3_GLES_SPIRV") != 0 && getenv("HALO3_GLES_SPIRV")[0] == '1';
+    if (const char *trace = getenv("HALO3_GLES_TRACE"))
+        g->trace_frame = (uint32_t)strtoul(trace, 0, 10);
+    if (const char *max = getenv("HALO3_GLES_TEXTURE_MAX"))
+        g->texture_max = (uint32_t)strtoul(max, 0, 10);
+    g->bc1_565 = !(getenv("HALO3_GLES_BC1_565") != 0 && getenv("HALO3_GLES_BC1_565")[0] == '0');
+    g->etc2 = !(getenv("HALO3_GLES_ETC2") != 0 && getenv("HALO3_GLES_ETC2")[0] == '0');
+    if (const char *stats = getenv("HALO3_FRAME_STATS"))
+        g->memory_report = (uint32_t)strtoul(stats, 0, 10) * 5u;
+
+    s_gpu_caps &caps = g->base.caps;
+    caps.kind = k_gpu_backend_gles;
+    caps.name = "gles";
+    caps.api_name = "OpenGL ES";
+    caps.api_major = 3;
+    caps.api_minor = 2;
+    snprintf(caps.device_name, sizeof(caps.device_name), "%s", (const char *)g_gl.glGetString(GL_RENDERER));
+    caps.shader_module_format = g->spirv_test ? SHADER_PACK_MODULE_FORMAT_SPIRV : SHADER_PACK_MODULE_FORMAT_GLSL;
+    caps.pipeline_cache_file = "program_cache_gles.bin";
+    g->frames_in_flight = info->frames_in_flight != 0 ? info->frames_in_flight : 2u;
+    if (g->frames_in_flight > GPU_FRAMES_MAX)
+        g->frames_in_flight = GPU_FRAMES_MAX;
+    caps.frames_in_flight = g->frames_in_flight;
+    GLint alignment = 16;
+    g_gl.glGetIntegerv(GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT, &alignment);
+    caps.uniform_offset_alignment = alignment > 16 ? (uint32_t)alignment : 16u;
+    caps.depth_stencil_format = k_gpu_format_d32_sfloat_s8_uint;
+    if (getenv("HALO3_GLES_DEPTH24") != 0)
+        caps.depth_stencil_format = k_gpu_format_d24_unorm_s8_uint;
+    caps.buffer_device_address = 0;
+    caps.vertex_id_excludes_base_vertex = 0; // gl_VertexID includes the base vertex, as Vulkan's VertexIndex
+    caps.point_sprites = 1;                  // GL_POINTS with gl_PointSize
+    caps.triangle_fans = 1;
+    caps.clip_distance = 1;                  // the GLSL emitter's own: an interpolated distance and a discard
+    caps.geometry = 1;                       // GLES 3.2: the pack's rectangle-list geometry shaders
+    caps.tessellation = 0;
+    caps.full_draw_index = 1;
+    caps.sampler_mirror_clamp_to_edge = 0;
+    caps.pipeline_library = 0;
+    caps.max_stage_samplers = k_group_samplers;
+    caps.max_stage_sampled_images = k_group_images;
+    caps.max_stage_uniform_buffers = XE_BINDING_VERTEX_FETCH + 1;
+    caps.max_dynamic_uniform_buffers = XE_BINDING_VERTEX_FETCH + 1;
+    caps.max_bind_groups = 2;
+    g->base.ops = &k_ops;
+    g->base.frame_index_ptr = &g->frame_slot;
+    g->base.rendering_ptr = &g->rendering;
+    g->base.rendering_width_ptr = &g->rendering_width;
+    g->base.rendering_height_ptr = &g->rendering_height;
+
+    GLint texels = 65536;
+    g_gl.glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels);
+    g->max_texture_buffer_bytes = (uint32_t)(texels > 0 && texels < (1 << 28) ? texels : 1 << 28) * 4u;
+    g->log_links = getenv("HALO3_GLES_LOG_LINKS") != 0;
+    if (const char *experiment = getenv("HALO3_GLES_EXPERIMENT")) {
+        static const char *const k_names[] = { "", "discard", "tiny", "noncoherent", "flatfs", "mediump", "occlusion" };
+        for (uint32_t i = 1; i < sizeof(k_names) / sizeof(k_names[0]); i++)
+            if (strcmp(experiment, k_names[i]) == 0)
+                g->experiment = i;
+    }
+    if (const char *rule = getenv("HALO3_GLES_ZERO_RULE"))
+        g->zero_rule = strcmp(rule, "off") == 0         ? k_zero_rule_off
+                       : strcmp(rule, "min") == 0       ? k_zero_rule_min
+                       : strcmp(rule, "materials") == 0 ? k_zero_rule_materials
+                                                        : 0u;
+    if (g->zero_rule == k_zero_rule_materials) {
+        const char *list = getenv("HALO3_GLES_ZERO_OFF_LIST");
+        FILE *f = list != 0 ? fopen(list, "r") : 0;
+        if (f == 0) {
+            log_text("HALO3_GLES_ZERO_RULE=materials needs HALO3_GLES_ZERO_OFF_LIST (a module list): min for all\n");
+            g->zero_rule = k_zero_rule_min;
+        } else {
+            unsigned module = 0;
+            while (fscanf(f, "%u", &module) == 1)
+                if (module < k_zero_off_bits)
+                    g->zero_off_modules[module >> 3] |= (uint8_t)(1u << (module & 7));
+            fclose(f);
+        }
+    }
+    g->vertex_spec = getenv("HALO3_GLES_VERTEX_SPEC") != 0 && strcmp(getenv("HALO3_GLES_VERTEX_SPEC"), "0") != 0;
+    g->rename = getenv("HALO3_GLES_RENAME") != 0 && strcmp(getenv("HALO3_GLES_RENAME"), "0") != 0;
+    if (g->experiment == k_experiment_occlusion && (g->occlusion = (s_occlusion_stats *)calloc(1, sizeof(s_occlusion_stats))) != 0)
+        g_gl.glGenQueries((GLsizei)k_occlusion_queries, g->occlusion->queries);
+    snprintf(g->driver, sizeof(g->driver), "%s %s", (const char *)g_gl.glGetString(GL_RENDERER),
+             (const char *)g_gl.glGetString(GL_VERSION));
+    if (const char *dir = getenv("HALO3_GLES_PROGRAM_CACHE"))
+        snprintf(g->cache_dir, sizeof(g->cache_dir), "%s", dir);
+    else if (const char *data = getenv("HALO3_DATA"))
+        snprintf(g->cache_dir, sizeof(g->cache_dir), "%s/gles_programs", data);
+    if (g->cache_dir[0] != 0 && mkdir(g->cache_dir, 0755) != 0 && errno != EEXIST)
+        g->cache_dir[0] = '\0';
+    g->compile_min_mb = 320;
+    if (const char *mb = getenv("HALO3_GLES_COMPILE_MIN_MB"))
+        g->compile_min_mb = (uint32_t)strtoul(mb, 0, 10);
+    g->allocator_reports = getenv("HALO3_GLES_MEMORY") != 0;
+    if (const char *level = getenv("HALO3_GLES_PROFILE"))
+        g->profile.level = (uint32_t)strtoul(level, 0, 10);
+    if (const char *cycle = getenv("HALO3_GLES_SKIP_CYCLE")) {
+        s_skip_cycle &skip = g->profile.skip;
+        skip.set_count = 1;
+        for (const char *c = cycle; *c != 0;) {
+            if (*c == ';') {
+                if (skip.set_count == k_skip_sets)
+                    break;
+                skip.set_count++;
+                c++;
+            } else if (*c >= '0' && *c <= '9') {
+                char *end;
+                const uint32_t module = (uint32_t)strtoul(c, &end, 10);
+                uint32_t &count = skip.counts[skip.set_count - 1];
+                if (count < k_skip_modules)
+                    skip.modules[skip.set_count - 1][count++] = module;
+                c = end;
+            } else {
+                c++;
+            }
+        }
+        if (g->profile.level != 1)
+            g->profile.level = 1; // (its report rotates the sets)
+    }
+    g->profile.current = -1;
+    g_gl.glGenSamplers(1, &g->helper_sampler);
+    g_gl.glSamplerParameteri(g->helper_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    g_gl.glSamplerParameteri(g->helper_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    g_gl.glSamplerParameteri(g->helper_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    g_gl.glSamplerParameteri(g->helper_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    g->dummy_2d = make_dummy(GL_TEXTURE_2D);
+    g->dummy_3d = make_dummy(GL_TEXTURE_3D);
+    g->dummy_cube = make_dummy(GL_TEXTURE_CUBE_MAP);
+    g->dummy_array = make_dummy(GL_TEXTURE_2D_ARRAY);
+
+    log_text("%s, GL %s, EGL %d.%d%s%s%s\n", caps.device_name, (const char *)g_gl.glGetString(GL_VERSION), major, minor,
+             g->norm16 ? ", norm16" : "", g->surfaceless ? ", surfaceless" : "",
+             g->spirv_test ? " (HALO3_GLES_SPIRV: nothing is drawn)" : "");
+    *out_backend = &g->base;
+    return k_gpu_ok;
+}
+
+#endif /* __linux__ */

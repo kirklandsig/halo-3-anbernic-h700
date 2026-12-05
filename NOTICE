@@ -1,0 +1,17 @@
+Halo 3 for Allwinner H700 handhelds
+
+This project's own work (the OpenGL ES backend in src/, the tools, the documentation and the screenshots) is
+dedicated to the public domain under CC0 1.0 (LICENSE).
+
+tools/patch_arm64.py and tools/patch_gles_shaders.py change the upstream Halo 3 decompilation
+(https://github.com/summers-aaron/halo-3, pinned commit in UPSTREAM_COMMIT): they contain short excerpts of its
+source as the text they find and replace. Those excerpts, and the files the scripts produce from the upstream tree,
+are under the upstream project's licence, reproduced in UPSTREAM_LICENSE:
+
+    Copyright (c) 2026 Aaron Summers, MIT License (Amended)
+
+src/gles_bcn.h's BC7 partition and anchor tables follow the BC7 format specification as Pillow's decoder gives
+them (Pillow: HPND licence, https://github.com/python-pillow/Pillow).
+
+Halo is a trademark of Microsoft. This project is not affiliated with Microsoft, Xbox Game Studios, Bungie,
+343 Industries or Halo Studios, and contains no game data.

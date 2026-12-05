@@ -1,0 +1,32 @@
+# Halo 3 on Anbernic H700 handhelds (native ARM64 port, PortMaster)
+
+> A native ARM64 (AArch64) port of the Halo 3 decompilation (https://github.com/summers-aaron/halo-3) to handhelds
+> built on the Allwinner H700 (Anbernic RG CubeXX, RG35XX Plus / H / SP / 2024, RG40XX H / V, RG34XX, RG28XX). The
+> game runs as native code on the Cortex-A53 cores and draws through a new OpenGL ES 3.2 renderer for the Mali-G31
+> GPU: no emulation, no Xenia, no Box64, no Wine. In development: not playable yet, no release. Source code, tools
+> and documentation only; players will need their own copy of the Xbox 360 game. CC0 1.0 for the project's own work.
+
+## Key facts
+
+- Game: Halo 3 (Xbox 360), decompiled to C++ by https://github.com/summers-aaron/halo-3 (pinned commit in
+  UPSTREAM_COMMIT).
+- Hardware: Allwinner H700, 4x Cortex-A53, Mali-G31 with a single shader core, 1 GB RAM.
+- Test device: Anbernic RG CubeXX (720x720) on Knulli.
+- Renderer: OpenGL ES 3.2 on Arm's Mali driver (r20p0); the driver has no Vulkan. Xbox 360 shaders are translated to
+  GLSL ES ahead of time and compiled on the device once (program binary cache).
+- Distribution plan: a PortMaster-format zip for Knulli, muOS, ROCKNIX and other H700 firmware, as for the Halo CE
+  port (https://github.com/kirklandsig/halo-ce-anbernic-rg35xx).
+
+## Frame rate (RG CubeXX, last updated 2026-12-05)
+
+- Sierra 117 jungle at 480x270, handheld detail settings: 10.5 fps (95 ms per frame, worst 98 ms). It was 0.6 fps
+  on the first day of tuning. Goal: 30 fps including the lows.
+
+## Documentation
+
+- README.md: overview, devices, FAQ.
+- docs/DEVLOG.md: dated progress updates with numbers and screenshots.
+- docs/PERFORMANCE.md: measurement method and frame breakdown.
+- docs/HOW-IT-WORKS.md: architecture.
+- docs/MALI-G31-NOTES.md: measured behaviour of the Mali-G31 and its driver.
+- docs/ROADMAP.md: next steps.
