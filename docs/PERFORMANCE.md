@@ -30,6 +30,8 @@
 | `HALO3_DRAW_DISTANCE` | 0.5 | half the object and decorator distances |
 | `HALO3_VK_THREAD` | 1 | the Xbox GPU front end and the GL calls on their own thread |
 | `HALO3_GLES_HANDHELD_LIGHTING` | 2 | the simplified lighting: albedo x lightmap or light probe, with fog |
+| `HALO3_GLES_HANDHELD_ALBEDO` | 1 | the albedo pass without its normal output (the simplified lighting never reads it) |
+| `HALO3_GLES_MEDIUMP_VARYINGS` | 1 | material shaders' interpolants at half precision |
 | `HALO3_GLES_TEXTURE_MAX` | 128 | textures capped at 128 texels (memory headroom) |
 | `HALO3_MOTION_BLUR` | 0 | no motion blur |
 | `HALO3_PARTICLES` | 0 | no particle systems (their GPU update needs compute shaders the Mali compiler cannot build yet) |
@@ -53,6 +55,17 @@ Results (2026-12-05 late night, the settings above; the first row with `HALO3_GL
 | Sierra 117 jungle, original lighting | 83.2 ms | 12.0 | 85.8 / 90.9 ms |
 | Sierra 117 jungle, handheld lighting | 61.1 ms | 16.4 | 63.1 / 69.5 ms |
 | The Covenant, handheld lighting | 74.8 ms | 13.4 | 78.3 / 83.2 ms |
+
+Results (2026-12-06, the settings above):
+
+| Scene | Frame time | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- |
+| Sierra 117 jungle | 55.1 ms | 18.1 | 57.4 / 61.1 ms |
+| The Covenant | 67.7 ms | 14.8 | 70.1 / 75.3 ms |
+
+Real costs in The Covenant, measured by skipping one thing at a time: foliage 8.7 ms (alpha-tested leaves in the
+albedo pass are most of it), water 3.7 ms, HUD 1.0 ms, final composite 0.4 ms. With every draw call issued but no
+rasterization, the game reaches its own 30 fps cap: the CPU side fits, the GPU is the gap.
 
 Note: a run's numbers count only if every shader program was compiled before it. A program that cannot be compiled
 during play (too little free memory) has its draws skipped for that run, which makes the frame look cheaper than it

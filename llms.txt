@@ -19,9 +19,10 @@
 
 ## Frame rate (RG CubeXX, last updated 2026-12-05)
 
-- Sierra 117 jungle at 480x270, handheld detail settings and the simplified handheld lighting: 16.4 fps (61 ms per
+- Sierra 117 jungle at 480x270, handheld detail settings and the simplified handheld renderer: 18.1 fps (55 ms per
   frame); 12.0 fps (83 ms) with Halo 3's original lighting.
-- The Covenant, opening battle (the harder benchmark from 2026-12-05 evening): 13.4 fps (75 ms per frame).
+- The Covenant, opening battle (the harder benchmark from 2026-12-05 evening): 14.8 fps (68 ms per frame).
+- The CPU side already fits 30 fps (measured with GPU work removed); the remaining gap is the GPU.
 - It was 0.6 fps on the first day of tuning. Goal: 30 fps including the lows. Current walls: GPU time (the Mali-G31
   has one shader core), the Mali driver's CPU cost per draw, and memory (1 GB shared by CPU and GPU).
 

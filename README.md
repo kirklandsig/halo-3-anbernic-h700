@@ -10,9 +10,9 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-05): in development, not playable yet.** On the handheld at 480x270 with the simplified
-  handheld lighting: the Sierra 117 jungle at **16.4 fps** (61 ms per frame), and the opening battle of The
-  Covenant, the harder benchmark, at **13.4 fps** (75 ms). That is up from 0.6 fps on the first day of tuning. The
+- **Status (2026-12-06): in development, not playable yet.** On the handheld at 480x270 with the simplified
+  handheld renderer: the Sierra 117 jungle at **18.1 fps** (55 ms per frame), and the opening battle of The
+  Covenant, the harder benchmark, at **14.8 fps** (68 ms). That is up from 0.6 fps on the first day of tuning. The
   goal is **30 fps including the lows**.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
@@ -38,6 +38,12 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-06 (overnight): 18 fps in the jungle, 14.8 in The Covenant; the first-run corruption fixed.** The albedo
+pass no longer writes the normals the simplified lighting never reads (-7 to -9%), and material shaders pass
+half-precision interpolants. Measured: the CPU side already fits 30 fps, so the remaining gap is all GPU. Fixed: the
+picture could be corrupted for a whole run after shaders compiled during play (garbage in new render targets fed
+through the bloom and exposure chain).
 
 **2026-12-05 (late night): 16 fps in the jungle with a simplified handheld lighting model.** The lighting pass's
 material shaders are replaced by a small generated one: the albedo times the baked lightmap (or the light probe for
@@ -99,8 +105,10 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-05 | The Covenant, opening battle (new benchmark) | 8.2 | 123 ms (126) |
 | 2026-12-05 | The Covenant: half draw distance, bloom overflow fixed | 8.9 | 112 ms (116) |
 | 2026-12-05 | Jungle: GPU front end on its own thread, detail 0.18 | 12.0 | 83 ms (86) |
-| 2026-12-05 | Jungle: simplified handheld lighting | **16.4** | **61 ms (63)** |
-| 2026-12-05 | The Covenant: the same | **13.4** | **75 ms (78)** |
+| 2026-12-05 | Jungle: simplified handheld lighting | 16.4 | 61 ms (63) |
+| 2026-12-05 | The Covenant: the same | 13.4 | 75 ms (78) |
+| 2026-12-06 | Jungle: no normals in the albedo pass, half-precision interpolants | **18.1** | **55 ms (57)** |
+| 2026-12-06 | The Covenant: the same | **14.8** | **68 ms (70)** |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -148,7 +156,7 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-The game runs natively on the RG CubeXX's H700 chip today, at about 16 fps in the jungle and 13 fps in The
+The game runs natively on the RG CubeXX's H700 chip today, at about 18 fps in the jungle and 15 fps in The
 Covenant's opening battle. It is not playable yet.
 The goal is a steady 30 fps on all H700 devices.
 

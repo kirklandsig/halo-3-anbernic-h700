@@ -572,6 +572,7 @@ struct s_image {
     uint32_t source_bytes;   // bytes per texel (per block for BC) of the data the frontend gives
     uint32_t block_size;     // texels per block side: 4 for BC, else 1
     uint32_t allocated;      // its GL storage exists (textures: from their first upload)
+    uint32_t needs_clear;    // a render target whose new storage is not cleared yet (clear_new_target)
     uint32_t level_offset;   // the description's level that is GL level 0 (levels above it are not stored)
     uint64_t serial;         // (framebuffer cache keys too)
     GLint bound_swizzle[4];  // the texture object's swizzle now (the recording thread sets it)
@@ -653,6 +654,18 @@ struct s_vspec {
 const uint32_t k_vs_unit_base = 16;  // vertex-stage texture units follow the fragment stage's 16
 const uint32_t k_buffer_elements = 16;
 
+// What program_defines decided for compile() (the defines say the same: they are the program's cache key)
+struct s_compile_options {
+    bool mediump;              // XE_EXPERIMENT_MEDIUMP: the fragment shader's main at mediump
+    bool nan_guard;            // XE_NAN_GUARD: the fragment shader's colour outputs with NaN as 0
+    bool varyings;             // XE_MEDIUMP_VARYINGS: the interpolants at mediump, both stages
+    bool handheld;             // XE_HANDHELD_LIGHTING: the fragment shader with handheld_main's main
+    uint32_t handheld_lightmap; // ... its lightmap fetch (0: the probe or ambient light)
+    bool no_normal;            // XE_NO_NORMAL_OUTPUT: the fragment shader's colour output 1 a global (k_variant_no_normal)
+    bool post_guard;           // XE_POST_GUARD: the colour outputs with NaN as 0 and infinities clamped to +-65000
+    bool static_foliage;       // XE_STATIC_FOLIAGE: the foliage vertex shader's wind amplitude (c251.x) zero
+};
+
 struct s_program {
     GLuint name;              // 0: did not link (draws with it are skipped)
     s_shader *vertex, *geometry, *fragment, *compute;
@@ -670,13 +683,17 @@ struct s_program {
     const uint8_t *spec_fetch; // ... read from this XeVertexFetch block
     uint32_t spec_frame;      // ... in this frame (frame_serial)
     uint32_t deferred;        // 1: not linked yet (linked at its first draw without a specialization)
+    s_compile_options options; // program_defines' choices for compile()
+    uint32_t connected;       // the interpolants (bit n: xe_l<n>) linked between the stages (program_defines)
     s_program *next;
 };
 // Program variants: the emitted text as is, or without the alpha test's discard (XE_ALPHA_TEST 0) for the pipelines
 // without an alpha test. A shader that may discard keeps the Mali from killing hidden pixels early (forward
 // pixel kill) and from writing depth early: in the jungle's overdraw ~30% of the main passes.
-// program variants: the emitted program, the opaque one (no alpha test), the handheld lighting's (handheld_eligible)
-const uint32_t k_variant_emitted = 0, k_variant_opaque = 1, k_variant_handheld = 2;
+// program variants: the emitted program, the opaque one (no alpha test), the handheld lighting's (handheld_eligible,
+// on its own); k_variant_no_normal is a bit beside emitted / opaque: the albedo pass's material shader without its
+// normal output (HALO3_GLES_HANDHELD_ALBEDO)
+const uint32_t k_variant_emitted = 0, k_variant_opaque = 1, k_variant_handheld = 2, k_variant_no_normal = 4;
 
 // A program of the program list: its modules (vertex, geometry, fragment, compute; k_no_module: none), variant and
 // vertex specialization (mask 0: none).
@@ -767,7 +784,8 @@ struct s_cpu_split {
 };
 // HALO3_GLES_SKIP_CYCLE="m,m;m;;m,m": sets of module numbers (vertex or fragment); each profile window (10 frames)
 // skips the draws of the next set's modules (an empty set: none), so the report shows what each set costs in the
-// pass as it is tiled (a draw's own glFinish timing at level 2 is not).
+// pass as it is tiled (a draw's own glFinish timing at level 2 is not). One set (no ';'): skipped all run without the
+// profiler, so the frame stats give its real cost.
 const uint32_t k_skip_sets = 16, k_skip_modules = 32;
 struct s_skip_cycle {
     uint32_t modules[k_skip_sets][k_skip_modules];
@@ -786,9 +804,11 @@ struct s_profile {
 };
 
 // HALO3_GLES_EXPERIMENT: "discard" and "tiny" (apply_viewport_scissor), "noncoherent" (op_buffer_create), "flatfs"
-// (link_program), "mediump" (compile; HALO3_GLES_MEDIUMP now), "noalbedo" (prepare_draw)
+// and "flatlight" (link_program), "mediump" (HALO3_GLES_MEDIUMP now), "occlusion" (occlusion queries around draws),
+// "noalbedo" (HALO3_GLES_NOALBEDO now) and "skipdraws" (prepare_draw)
 enum { k_experiment_none, k_experiment_discard, k_experiment_tiny, k_experiment_noncoherent, k_experiment_flatfs,
-       k_experiment_mediump, k_experiment_occlusion, k_experiment_noalbedo, k_experiment_flatlight };
+       k_experiment_mediump, k_experiment_occlusion, k_experiment_noalbedo, k_experiment_flatlight,
+       k_experiment_skipdraws };
 // HALO3_GLES_EXPERIMENT=occlusion: every draw that tests depth without writing it in a pass 400+ wide (the static
 // lighting pass, after the albedo pass laid the depth down) under a GL_ANY_SAMPLES_PASSED query; every 30 frames the
 // share of those draws and their indices that drew no pixel: what culling hidden objects could save at most
@@ -833,6 +853,19 @@ bool env_flag(const char *name, bool fallback)
     return value != 0 ? strcmp(value, "0") != 0 : fallback;
 }
 
+// A numeric switch: its value, or `fallback` when it is not set.
+uint32_t env_uint(const char *name, uint32_t fallback)
+{
+    const char *value = getenv(name);
+    return value != 0 ? (uint32_t)strtoul(value, 0, 10) : fallback;
+}
+
+float env_float(const char *name, float fallback)
+{
+    const char *value = getenv(name);
+    return value != 0 ? (float)atof(value) : fallback;
+}
+
 struct s_gles {
     s_gpu_backend base;
     EGLDisplay display;
@@ -859,6 +892,8 @@ struct s_gles {
     uint32_t frame_slot;           // gpu_frame_index
     uint32_t frame_serial;         // frames begun
     uint32_t frame_passes;         // passes begun in this frame (profile labels)
+    uint32_t pass_skipped;         // HALO3_GLES_SKIP_PASSES: this pass's draws are skipped (prepare_draw)
+    uint32_t skip_passes;          // HALO3_GLES_SKIP_PASSES="1,2": bit n = the frame's pass #n (a pass's real cost)
     uint32_t completed_serial;     // frames known done
     uint32_t recording;
     s_frame frames[GPU_FRAMES_MAX];
@@ -902,6 +937,7 @@ struct s_gles {
     uint32_t draws_skipped, draws;
     uint32_t trace_frame;          // HALO3_GLES_TRACE: the frame whose operations are logged
     uint32_t stall_frame;          // HALO3_GLES_STALL_FRAME: the frame that begins 10 s late (an in-game compile's stall)
+    char dump_sources[256];        // HALO3_GLES_DUMP_SOURCES: the directory compile() writes each stage's text to
 
     // shaders
     s_shader **modules;
@@ -923,9 +959,12 @@ struct s_gles {
     uint32_t zero_rule;                // HALO3_GLES_ZERO_RULE (k_zero_rule_*)
     uint8_t zero_off_modules[k_module_bits / 8]; // k_zero_rule_materials: the material modules
     uint8_t highp_modules[k_module_bits / 8];    // HALO3_GLES_HIGHP_LIST: fragment modules mediump leaves alone
+    uint8_t static_foliage_modules[k_module_bits / 8]; // HALO3_GLES_STATIC_FOLIAGE: vertex modules without wind
     bool mediump;                      // HALO3_GLES_MEDIUMP=1 (or HALO3_GLES_EXPERIMENT=mediump): see compile()
     bool mediump_materials;            // HALO3_GLES_MEDIUMP=materials: only the material templates' (zero_off_modules)
     bool mediump_varyings;             // HALO3_GLES_MEDIUMP_VARYINGS=1: material programs' interpolants (compile())
+    bool handheld_albedo;              // HALO3_GLES_HANDHELD_ALBEDO=1: albedo pass without normals (k_variant_no_normal)
+    bool post_guard;                   // HALO3_GLES_POST_GUARD (default on, 0: off): see program_defines
     bool vertex_spec;                 // HALO3_GLES_VERTEX_SPEC=1 (s_vspec)
     bool rename;                       // HALO3_GLES_RENAME=1 (s_rename)
     bool bilinear;                     // HALO3_GLES_BILINEAR=1: no blending between mip levels (half the filter cost)
@@ -1955,6 +1994,7 @@ s_gpu_image *op_image_create(s_gpu_backend *gpu, const s_gpu_image_desc *desc)
         free(image);
         return 0;
     }
+    image->needs_clear = !texture; // (the recording thread clears it before its first pass: clear_new_target)
     image->bound_swizzle[0] = GL_RED;
     image->bound_swizzle[1] = GL_GREEN;
     image->bound_swizzle[2] = GL_BLUE;
@@ -2358,8 +2398,6 @@ struct s_text {
     }
 };
 
-// One stage of a program: the module's text with `defines` after its #version line.
-// The module's text is decompressed for the call and freed again (the pack's cache of it would hold 144 MB).
 // A shader of the backend's own text (no compile check: the link reports it).
 GLuint compile_text(GLenum type, const char *text)
 {
@@ -2370,37 +2408,41 @@ GLuint compile_text(GLenum type, const char *text)
 }
 
 // ---- the handheld renderer's lighting (HALO3_GLES_HANDHELD_LIGHTING) ----
-// A lighting-pass material shader of the world (it reads the G-buffer, tf10 and tf11, and a layered lightmap, tf12 or
-// tf13 as a 3D or stacked texture) is compiled with a small main instead of its own: the albedo from the G-buffer at
-// the pixel times the lightmap at the surface's lightmap coordinate (Texcoord0: u, v, layer as .z, .x, .y), written
-// through the lighting pass's two-target encoding (oC0 the colour, oC1 the colour over c0.y; c0.w and c0.z their
-// alphas; PS bools 14 and 15 their square roots; then the targets' exponent biases). No normal maps, specular or
-// environment maps: the simplified look the user chose for 30 fps.
+// A lighting-pass material shader (handheld_eligible) is compiled with a small main instead of its own: the albedo from
+// the G-buffer at the pixel times the light, then the game's fog, written through the lighting pass's two-target
+// encoding (oC0 the colour, oC1 the colour over c0.y; c0.w and c0.z their alphas; PS bools 14 and 15 their square
+// roots; then the targets' exponent biases). The light: the world materials' layered lightmap (tf12 or tf13, 3D or
+// stacked) at the surface's lightmap coordinate (lightmap_coordinates: each family keeps it elsewhere); the probe-lit
+// materials' SH DC terms (sh_ambient); else a neutral ambient. No normal maps, specular or environment maps: the
+// simplified look the user chose for 30 fps.
 const uint32_t k_handheld_revision = 8; // bump with every change to handheld_main's text (it is in the program keys)
 
-// A lighting-pass material shader: it reads the G-buffer's albedo (fetch 10, 2D). EXPERIMENT=flatlight gives these
-// a flat fragment shader (the lighting pass's cost without its pixel shading: the vertex shaders stay).
-bool reads_gbuffer(const s_shader *fragment)
+// Whether `fragment` samples fetch `fetch` as a texture of kind `kind`.
+bool has_unit(const s_shader *fragment, uint32_t fetch, uint32_t kind)
 {
     for (uint32_t i = 0; fragment != 0 && fragment->units != 0 && i < fragment->record.unit_count; i++)
-        if (fragment->units[i].fetch == 10 && fragment->units[i].kind == k_shader_pack_glsl_unit_2d)
+        if (fragment->units[i].fetch == fetch && fragment->units[i].kind == kind)
             return true;
     return false;
 }
 
+// A lighting-pass material shader: it reads the G-buffer's albedo (fetch 10, 2D). Mode 2's test (handheld_eligible);
+// EXPERIMENT=flatlight gives these a flat fragment shader (the lighting pass's cost without its pixel shading).
+bool reads_gbuffer(const s_shader *fragment) { return has_unit(fragment, 10, k_shader_pack_glsl_unit_2d); }
+
+// A lit world material: the G-buffer's albedo and normal (fetches 10 and 11, 2D) and a layered lightmap (12 or 13).
 bool handheld_lightmapped(const s_shader *fragment)
 {
-    if (fragment == 0 || fragment->units == 0)
-        return false;
-    bool albedo = false, normal = false, lightmap = false;
-    for (uint32_t i = 0; i < fragment->record.unit_count; i++) {
-        const s_shader_pack_file_glsl_unit &u = fragment->units[i];
-        albedo = albedo || (u.fetch == 10 && u.kind == k_shader_pack_glsl_unit_2d);
-        normal = normal || (u.fetch == 11 && u.kind == k_shader_pack_glsl_unit_2d);
-        lightmap = lightmap || ((u.fetch == 12 || u.fetch == 13) &&
-                                (u.kind == k_shader_pack_glsl_unit_3d || u.kind == k_shader_pack_glsl_unit_stacked));
-    }
-    return albedo && normal && lightmap;
+    const uint32_t k_3d = k_shader_pack_glsl_unit_3d, k_stacked = k_shader_pack_glsl_unit_stacked;
+    return reads_gbuffer(fragment) && has_unit(fragment, 11, k_shader_pack_glsl_unit_2d) &&
+           (has_unit(fragment, 12, k_3d) || has_unit(fragment, 12, k_stacked) || has_unit(fragment, 13, k_3d) ||
+            has_unit(fragment, 13, k_stacked));
+}
+
+// The lightmap fetch handheld_main samples for `fragment` (0: none, the probe or ambient light).
+uint32_t handheld_lightmap(const s_gles *g, const s_shader *fragment)
+{
+    return handheld_lightmapped(fragment) ? g->handheld_lightmap : 0u;
 }
 
 // Whether a pipeline's program of `fragment` takes the handheld lighting (k_variant_handheld): mode 1 the lightmapped
@@ -2429,37 +2471,66 @@ bool declared_name(const char *body, const char *prefix, char *out, size_t size)
     return n != 0;
 }
 
+// One line of a module's text (from `line`, its leading newline included, to the next newline) as its own string
+// for sscanf: glibc's sscanf measures its whole input first, so per-line calls on the module text took time
+// quadratic in its length. A line longer than the buffer is scanned in place.
+const char *line_text(const char *line, char *buffer, size_t size)
+{
+    const char *end = strchr(line + 1, '\n');
+    const size_t n = end != 0 ? (size_t)(end - line) : strlen(line);
+    if (n >= size)
+        return line;
+    memcpy(buffer, line, n);
+    buffer[n] = '\0';
+    return buffer;
+}
+
+// The interpolant a module loads register rK from ("\trK = xe_lJ"): J, or false.
+bool register_interpolant(const char *body, unsigned reg, unsigned *interpolant)
+{
+    char load[24];
+    snprintf(load, sizeof(load), "\tr%u = xe_l", reg);
+    const char *at = reg != ~0u ? strstr(body, load) : 0;
+    if (at == 0)
+        return false;
+    char *end = 0;
+    *interpolant = (unsigned)strtoul(at + strlen(load), &end, 10);
+    return end != at + strlen(load);
+}
+
+// A fetch constant's dword 5 (its dimension in bits 9-10: 2 = 3D) as the translated code reads it: row (6n + 5) / 4,
+// component (6n + 5) % 4 of xe_f.
+void fetch_dimension(uint32_t fetch, char *out, size_t size)
+{
+    const uint32_t dword = 6u * fetch + 5u;
+    snprintf(out, size, "xe_f[%u].%c", dword / 4u, "xyzw"[dword % 4u]);
+}
+
 // The lightmap fetch's coordinates as the module computes them (the families differ: 351's r0 as .z .x .y, the
-// terrain's r4 as .x .y .z): before the first test of the fetch constant's dimension ("= xe_f[row].c;"), the last
+// terrain's r4 as .x .y .z): before the first test of the fetch constant's dimension ("= <dimension>;"), the last
 // register copy ("vec4 tA = rK;") and the three components read from it in order, through rK's interpolant
 // ("rK = xe_lJ;"). Writes "vec3(xe_lJ.a, xe_lJ.b, xe_lJ.c)"; false: not found.
-bool lightmap_coordinates(const char *body, uint32_t lightmap, char *out, size_t size)
+bool lightmap_coordinates(const char *body, const char *main_at, const char *dimension, char *out, size_t size)
 {
-    const uint32_t dword = 6u * lightmap + 5u;
     char test[32];
-    snprintf(test, sizeof(test), "= xe_f[%u].%c;", dword / 4u, "xyzw"[dword % 4u]);
-    const char *main_at = strstr(body, "\nvoid main()");
-    const char *end = main_at != 0 ? strstr(main_at, test) : 0;
+    snprintf(test, sizeof(test), "= %s;", dimension);
+    const char *end = strstr(main_at, test);
     if (end == 0)
         return false;
     unsigned copy = ~0u, reg = ~0u, count = 0;
-    char comps[3] = {};
+    char comps[3] = {}, buffer[192];
     for (const char *line = main_at; line != 0 && line < end; line = strchr(line + 1, '\n')) {
+        const char *text = line_text(line, buffer, sizeof(buffer));
         unsigned a = 0, k = 0, x = 0, b = 0;
         char c = 0;
-        if (sscanf(line, " vec4 t%u = r%u;", &a, &k) == 2) {
+        if (sscanf(text, " vec4 t%u = r%u;", &a, &k) == 2) {
             copy = a, reg = k, count = 0;
-        } else if (copy != ~0u && count < 3 && sscanf(line, " float t%u = t%u.%c;", &x, &b, &c) == 3 && b == copy) {
+        } else if (copy != ~0u && count < 3 && sscanf(text, " float t%u = t%u.%c;", &x, &b, &c) == 3 && b == copy) {
             comps[count++] = c;
         }
     }
-    if (reg == ~0u || count != 3)
-        return false;
-    char load[24];
-    snprintf(load, sizeof(load), "\tr%u = xe_l", reg);
-    const char *at = strstr(body, load);
     unsigned interpolant = 0;
-    if (at == 0 || sscanf(at + strlen(load), "%u", &interpolant) != 1)
+    if (count != 3 || !register_interpolant(body, reg, &interpolant))
         return false;
     const int n = snprintf(out, size, "vec3(xe_l%u.%c, xe_l%u.%c, xe_l%u.%c)", interpolant, comps[0], interpolant,
                            comps[1], interpolant, comps[2]);
@@ -2471,103 +2542,99 @@ bool lightmap_coordinates(const char *body, uint32_t lightmap, char *out, size_t
 // their .x are the per-channel DC terms. Finds per module the register whose .zwy meets each weight ("vec4 tA = rK;",
 // "vec4 tB = tA.zwyy;", a constant vector, one of its components splatted) and rK's interpolant. Writes
 // "vec3(xe_lR.x, xe_lG.x, xe_lB.x)"; false: not found.
-bool sh_ambient(const char *body, char *out, size_t size)
+bool sh_ambient(const char *body, const char *main_at, char *out, size_t size)
 {
     const uint32_t k_weights[3] = { 0x3E59C27Fu, 0x3F371498u, 0x3D93D60Bu }; // R, G, B
-    const char *main_at = strstr(body, "\nvoid main()");
-    if (main_at == 0)
-        return false;
-    unsigned copy_t = ~0u, copy_r = ~0u, zwy_t = ~0u, zwy_r = ~0u, const_t = ~0u, vals[4] = {};
+    unsigned copy_t = ~0u, copy_r = ~0u, zwy_r = ~0u, const_t = ~0u, vals[4] = {};
     unsigned regs[3] = { ~0u, ~0u, ~0u };
+    char buffer[192];
     for (const char *line = main_at; line != 0 && (regs[0] == ~0u || regs[1] == ~0u || regs[2] == ~0u);
          line = strchr(line + 1, '\n')) {
+        const char *text = line_text(line, buffer, sizeof(buffer));
         unsigned a = 0, b = 0, v[4] = {};
         char c[4] = {};
-        if (sscanf(line, " vec4 t%u = r%u;", &a, &b) == 2) {
+        if (sscanf(text, " vec4 t%u = r%u;", &a, &b) == 2) {
             copy_t = a, copy_r = b;
-        } else if (sscanf(line, " vec4 t%u = t%u.zwyy;", &a, &b) == 2 && b == copy_t) {
-            zwy_t = a, zwy_r = copy_r;
-        } else if (sscanf(line, " vec4 t%u = uintBitsToFloat(uvec4(0x%xu, 0x%xu, 0x%xu, 0x%xu));", &a, &v[0], &v[1],
+        } else if (sscanf(text, " vec4 t%u = t%u.zwyy;", &a, &b) == 2 && b == copy_t) {
+            zwy_r = copy_r;
+        } else if (sscanf(text, " vec4 t%u = uintBitsToFloat(uvec4(0x%xu, 0x%xu, 0x%xu, 0x%xu));", &a, &v[0], &v[1],
                           &v[2], &v[3]) == 5) {
             const_t = a;
             memcpy(vals, v, sizeof(vals));
-        } else if (zwy_r != ~0u && sscanf(line, " vec4 t%u = t%u.%c%c%c%c;", &a, &b, &c[0], &c[1], &c[2], &c[3]) == 6 &&
+        } else if (zwy_r != ~0u && sscanf(text, " vec4 t%u = t%u.%c%c%c%c;", &a, &b, &c[0], &c[1], &c[2], &c[3]) == 6 &&
                    b == const_t && c[0] == c[1] && c[1] == c[2] && c[2] == c[3] && c[0] >= 'w' && c[0] <= 'z') {
             const unsigned value = vals[c[0] == 'w' ? 3 : c[0] - 'x'];
             for (uint32_t i = 0; i < 3; i++)
                 if (value == k_weights[i] && regs[i] == ~0u)
                     regs[i] = zwy_r;
-            zwy_t = zwy_r = ~0u;
+            zwy_r = ~0u;
         }
     }
-    (void)zwy_t;
     unsigned interpolants[3];
-    for (uint32_t i = 0; i < 3; i++) {
-        char load[24];
-        snprintf(load, sizeof(load), "\tr%u = xe_l", regs[i]);
-        const char *at = regs[i] != ~0u ? strstr(body, load) : 0;
-        if (at == 0 || sscanf(at + strlen(load), "%u", &interpolants[i]) != 1)
+    for (uint32_t i = 0; i < 3; i++)
+        if (!register_interpolant(body, regs[i], &interpolants[i]))
             return false;
-    }
     const int n = snprintf(out, size, "vec3(xe_l%u.x, xe_l%u.x, xe_l%u.x)", interpolants[0], interpolants[1],
                            interpolants[2]);
     return n > 0 && (size_t)n < size;
 }
 
-// handheld_lightmapped's replacement main for a module (`body`: its text, declarations first); false: it lacks a
-// sampler or a lightmap coordinate this needs.
+// handheld_eligible's replacement main for a module (`body`: its text, declarations first; `lightmap`: the lightmap
+// fetch, 0 for the probe or ambient light); false: it lacks main, the fog interpolants, the albedo sampler, or a
+// lightmap sampler or coordinate this needs.
 bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size)
 {
+    // the atmosphere, as the lighting shaders end: colour x extinction (Color0) + inscatter (Color1). A module without
+    // both keeps its own shader: drawn without its fog, distant geometry stood out of the sky as pale boxes.
+    const char *main_at = strstr(body, "\nvoid main()");
     char albedo[64];
-    if (!declared_name(body, " xe_tf10_2d_s", albedo, sizeof(albedo)))
+    if (main_at == 0 || strstr(body, " xe_l16;") == 0 || strstr(body, " xe_l17;") == 0 ||
+        !declared_name(body, " xe_tf10_2d_s", albedo, sizeof(albedo)))
         return false;
+    // a sample's fetch-derived gamma decode, as the translated code does it (when the module has the decoder)
     const bool pwl = strstr(body, "vec4 xe_pwl_gamma_to_linear(") != 0;
-    const char *degamma = "\t%s = mix(%s, xe_pwl_gamma_to_linear(%s), notEqual(uvec4(xe_fetch_derived[%u].x) & "
-                          "uvec4(1u, 2u, 4u, 8u), uvec4(0u)));\n";
-    char gamma_albedo[200] = "";
-    if (pwl)
-        snprintf(gamma_albedo, sizeof(gamma_albedo), degamma, "albedo", "albedo", "albedo", 10u);
+    auto degamma = [pwl](char *to, size_t to_size, const char *v, uint32_t fetch) {
+        to[0] = '\0';
+        if (pwl)
+            snprintf(to, to_size,
+                     "\t%s = mix(%s, xe_pwl_gamma_to_linear(%s), notEqual(uvec4(xe_fetch_derived[%u].x) & "
+                     "uvec4(1u, 2u, 4u, 8u), uvec4(0u)));\n",
+                     v, v, v, fetch);
+    };
+    char gamma_albedo[200];
+    degamma(gamma_albedo, sizeof(gamma_albedo), "albedo", 10u);
     // the light: the lightmap at the surface's lightmap coordinates; or (lightmap 0) the probe's DC terms for the
     // probe-lit materials (sh_ambient, x XE_HANDHELD_SH_SCALE), else a neutral XE_HANDHELD_AMBIENT
-    char light[1200] = "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n";
-    char probe[96];
-    if (lightmap == 0 && sh_ambient(body, probe, sizeof(probe)))
-        snprintf(light, sizeof(light), "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n", probe);
+    char light[1200], probe[96];
     if (lightmap != 0) {
-        char coordinates[96], stacked[64] = "", volume[64] = "", prefix[48];
-        if (!lightmap_coordinates(body, lightmap, coordinates, sizeof(coordinates)))
-            return false;
+        char stacked[64] = "", volume[64] = "", prefix[48], dimension[16], coordinates[96];
         snprintf(prefix, sizeof(prefix), " xe_tf%u_stacked_s", lightmap);
         declared_name(body, prefix, stacked, sizeof(stacked));
         snprintf(prefix, sizeof(prefix), " xe_tf%u_3d_s", lightmap);
         declared_name(body, prefix, volume, sizeof(volume));
-        if (stacked[0] == 0 && volume[0] == 0)
+        fetch_dimension(lightmap, dimension, sizeof(dimension));
+        if ((stacked[0] == 0 && volume[0] == 0) ||
+            !lightmap_coordinates(body, main_at, dimension, coordinates, sizeof(coordinates)))
             return false;
-        // the fetch constant's dword 5 (its dimension in bits 9-10: 2 = 3D) is row (6n + 5) / 4, component (6n + 5) % 4
-        const uint32_t dword = 6u * lightmap + 5u;
-        char sample[560];
+        // a 3D lightmap at lmc, a stacked one's layer round(w x layers); both declared: the fetch constant chooses
+        char from_volume[96], from_stacked[200], sample[560], gamma_lm[200];
+        snprintf(from_volume, sizeof(from_volume), "texture(%s, lmc)", volume);
+        snprintf(from_stacked, sizeof(from_stacked),
+                 "texture(%s, vec3(lmc.xy, floor(lmc.z * float(textureSize(%s, 0).z) + 0.5)))", stacked, stacked);
         if (stacked[0] != 0 && volume[0] != 0)
-            snprintf(sample, sizeof(sample),
-                     "\tvec4 lm;\n\tif (((xe_f[%u].%c >> 9u) & 3u) == 2u) lm = texture(%s, lmc);\n"
-                     "\telse lm = texture(%s, vec3(lmc.xy, floor(lmc.z * float(textureSize(%s, 0).z) + 0.5)));\n",
-                     dword / 4u, "xyzw"[dword % 4u], volume, stacked, stacked);
-        else if (stacked[0] != 0)
-            snprintf(sample, sizeof(sample),
-                     "\tvec4 lm = texture(%s, vec3(lmc.xy, floor(lmc.z * float(textureSize(%s, 0).z) + 0.5)));\n",
-                     stacked, stacked);
+            snprintf(sample, sizeof(sample), "\tvec4 lm;\n\tif (((%s >> 9u) & 3u) == 2u) lm = %s;\n\telse lm = %s;\n",
+                     dimension, from_volume, from_stacked);
         else
-            snprintf(sample, sizeof(sample), "\tvec4 lm = texture(%s, lmc);\n", volume);
-        char gamma_lm[200] = "";
-        if (pwl)
-            snprintf(gamma_lm, sizeof(gamma_lm), degamma, "lm", "lm", "lm", lightmap);
-        snprintf(light, sizeof(light), "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n",
+            snprintf(sample, sizeof(sample), "\tvec4 lm = %s;\n", stacked[0] != 0 ? from_stacked : from_volume);
+        degamma(gamma_lm, sizeof(gamma_lm), "lm", lightmap);
+        snprintf(light, sizeof(light),
+                 "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n",
                  coordinates, sample, gamma_lm, lightmap);
+    } else if (sh_ambient(body, main_at, probe, sizeof(probe))) {
+        snprintf(light, sizeof(light), "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n", probe);
+    } else {
+        snprintf(light, sizeof(light), "%s", "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n");
     }
-    // the atmosphere, as the lighting shaders end: colour x extinction (Color0) + inscatter (Color1). A module without
-    // both keeps its own shader: drawn without its fog, distant geometry stood out of the sky as pale boxes.
-    const bool fog = strstr(body, " xe_l16;") != 0 && strstr(body, " xe_l17;") != 0;
-    if (!fog)
-        return false;
     const int n = snprintf(out, size,
         "\nvoid main() {\n"
         "#ifdef XE_USER_CLIP\n"
@@ -2575,31 +2642,32 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size)
         "#endif\n"
         "\tvec4 albedo = texelFetch(%s, ivec2(gl_FragCoord.xy), 0);\n%s"
         "\talbedo *= uintBitsToFloat(xe_fetch_derived[10].y);\n%s"
-        "\tvec3 lit = albedo.xyz * light;\n%s"
+        "\tvec3 lit = albedo.xyz * light;\n"
+        "\tlit = lit * xe_l16.xyz + xe_l17.xyz;\n"
         "\tvec4 c0 = vec4(lit, xe_c_ps[0].w), c1 = vec4(lit / xe_c_ps[0].y, xe_c_ps[0].z);\n"
         "\tif ((xe_b[1].x & 0x00004000u) != 0u) c0.xyz = sqrt(abs(c0.xyz));\n"
         "\tif ((xe_b[1].x & 0x00008000u) != 0u) c1.xyz = sqrt(abs(c1.xyz));\n"
         "\txe_color_0 = c0 * xe_color_exp_bias.x;\n"
         "\txe_color_1 = c1 * xe_color_exp_bias.y;\n"
         "}\n",
-        albedo, gamma_albedo, light, fog ? "\tlit = lit * xe_l16.xyz + xe_l17.xyz;\n" : "");
+        albedo, gamma_albedo, light);
     return n > 0 && (size_t)n < size;
 }
 
 // The interpolants (bit n: xe_l<n>) handheld_main's main for `fragment` reads: the lightmap coordinate or the probe
 // terms, and the fog. program_defines connects only these, so the vertex shader's other outputs become its globals
 // and its compiler drops their work (the lighting vertex shaders compute normals, view vectors and more for the
-// original lighting). The module's own inputs where handheld_main does not apply.
-uint32_t handheld_inputs(s_gles *g, s_shader *fragment, uint32_t lightmap)
+// original lighting). The module's own inputs where handheld_main does not apply. Computed once per module.
+uint32_t handheld_inputs(s_gles *g, s_shader *fragment)
 {
-    pthread_mutex_lock(&g->pack_lock);
+    s_lock lock(&g->pack_lock);
     if (!fragment->handheld_inputs_known) {
         uint32_t mask = fragment->record.inputs;
         const char *text =
             fragment->pack != 0 ? (const char *)shader_pack_module_code(fragment->pack, fragment->module_index, 0) : 0;
         const char *body = text != 0 ? strchr(text, '\n') : 0;
         static char main_text[4096]; // (g->pack_lock held)
-        if (body != 0 && handheld_main(body + 1, lightmap, main_text, sizeof(main_text))) {
+        if (body != 0 && handheld_main(body + 1, handheld_lightmap(g, fragment), main_text, sizeof(main_text))) {
             mask = 0;
             for (const char *at = strstr(main_text, "xe_l"); at != 0; at = strstr(at + 4, "xe_l")) {
                 char *end = 0;
@@ -2614,12 +2682,15 @@ uint32_t handheld_inputs(s_gles *g, s_shader *fragment, uint32_t lightmap)
         fragment->handheld_inputs = mask;
         fragment->handheld_inputs_known = true;
     }
-    const uint32_t mask = fragment->handheld_inputs;
-    pthread_mutex_unlock(&g->pack_lock);
-    return mask;
+    return fragment->handheld_inputs;
 }
 
-GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defines)
+uint64_t fnv64(uint64_t hash, const void *data, size_t size);
+
+// One stage of program `options`' program: the module's text with `defines` after its #version line, rewritten as the
+// options say. The module's text is decompressed for the call and freed again (the pack's cache of it would hold
+// 144 MB).
+GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defines, const s_compile_options &options)
 {
     pthread_mutex_lock(&g->pack_lock);
     const char *text = (const char *)shader_pack_module_code(shader->pack, shader->module_index, 0);
@@ -2640,41 +2711,42 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
     // with NaN as 0. Without the zero rule 0 * inf is NaN, and at mediump small values flush to 0 (a 1/x of one is
     // inf): on the Mali a fixed band of NaN pixels at the top and left reached the bloom chain and covered the screen
     // edges with garbage.
-    const bool fragment = type == GL_FRAGMENT_SHADER && defines != 0;
-    const bool mediump = fragment && strstr(defines, "XE_EXPERIMENT_MEDIUMP") != 0;
-    // XE_HANDHELD_LIGHTING (program_defines): the module's declarations with handheld_main's main
-    const bool handheld = fragment && strstr(defines, "XE_HANDHELD_LIGHTING") != 0;
-    const bool nan_guard = fragment && strstr(defines, "XE_NAN_GUARD") != 0;
-    // XE_MEDIUMP_VARYINGS (program_defines: HALO3_GLES_MEDIUMP_VARYINGS, material programs): the interpolants at
-    // mediump in both stages; the Mali stores a vertex's outputs at their precision (half the bytes to write and read
-    // back) and interpolates fp16 faster. The textures are small enough (HALO3_GLES_TEXTURE_MAX) for fp16 coordinates.
-    const bool varyings = (fragment || type == GL_VERTEX_SHADER) && defines != 0 &&
-                          strstr(defines, "XE_MEDIUMP_VARYINGS") != 0;
-    const char *main_at = mediump || handheld || nan_guard || varyings ? strstr(body, "\nvoid main()") : 0;
+    // XE_HANDHELD_LIGHTING: the module's declarations with handheld_main's main.
+    // XE_MEDIUMP_VARYINGS (HALO3_GLES_MEDIUMP_VARYINGS, material programs): the interpolants at mediump in both
+    // stages; the Mali stores a vertex's outputs at their precision (half the bytes to write and read back) and
+    // interpolates fp16 faster. The textures are small enough (HALO3_GLES_TEXTURE_MAX) for fp16 coordinates.
+    const bool fragment = type == GL_FRAGMENT_SHADER;
+    const bool mediump = fragment && options.mediump, handheld = fragment && options.handheld;
+    const bool nan_guard = fragment && options.nan_guard, varyings = options.varyings;
+    const bool no_normal = fragment && options.no_normal, post_guard = fragment && options.post_guard;
+    const bool static_foliage = type == GL_VERTEX_SHADER && options.static_foliage;
+    const char *main_at = mediump || handheld || nan_guard || varyings || no_normal || post_guard || static_foliage
+                              ? strstr(body, "\nvoid main()")
+                              : 0;
     static char handheld_text[4096]; // (g->pack_lock held)
-    const char *handheld_define = handheld ? strstr(defines, "XE_HANDHELD_LIGHTING ") : 0;
-    const uint32_t handheld_lightmap =
-        handheld_define != 0 ? (uint32_t)strtoul(handheld_define + strlen("XE_HANDHELD_LIGHTING "), 0, 10) : 0u;
     const bool replaced = handheld && main_at != 0 &&
-                          handheld_main(body, handheld_lightmap, handheld_text, sizeof(handheld_text));
-    const bool guard = nan_guard && !replaced;
-    char epilogue[512] = "";
+                          handheld_main(body, options.handheld_lightmap, handheld_text, sizeof(handheld_text));
+    const bool guard = (nan_guard || post_guard) && !replaced;
+    char epilogue[768] = "";
     if (main_at != 0 && guard) {
         size_t n = (size_t)snprintf(epilogue, sizeof(epilogue), "\n#undef main\nvoid main() {\n\txe_main_body();\n");
         for (uint32_t c = 0; c < 4 && n < sizeof(epilogue); c++) {
             char declared[48];
             snprintf(declared, sizeof(declared), " vec4 xe_color_%u;", c);
-            if (strstr(body, declared) != 0)
+            if (strstr(body, declared) == 0)
+                continue;
+            if (post_guard) // (XE_POST_GUARD: infinities clamped too)
+                n += (size_t)snprintf(epilogue + n, sizeof(epilogue) - n,
+                                      "\txe_color_%u = clamp(mix(xe_color_%u, vec4(0.0), isnan(xe_color_%u)), "
+                                      "vec4(-65000.0), vec4(65000.0));\n",
+                                      c, c, c);
+            else
                 n += (size_t)snprintf(epilogue + n, sizeof(epilogue) - n,
                                       "\txe_color_%u = mix(xe_color_%u, vec4(0.0), isnan(xe_color_%u));\n", c, c, c);
         }
         if (n < sizeof(epilogue))
             snprintf(epilogue + n, sizeof(epilogue) - n, "}\n");
     }
-    const char *before_main = mediump && guard ? "\nprecision mediump float;\n#define main xe_main_body"
-                              : mediump        ? "\nprecision mediump float;"
-                              : guard          ? "\n#define main xe_main_body"
-                                               : "";
     const GLsizei k_parts = 48;
     GLint lengths[k_parts];
     const char *parts[k_parts];
@@ -2702,13 +2774,44 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
                 from = at + strlen(keep) + strlen("highp");
             }
         }
+        // XE_NO_NORMAL_OUTPUT: colour output 1 (the albedo pass's normal) a global: its bump sampling and maths and the
+        // vertex shader's tangent frame are dead code (the outputs follow the inputs in the text)
+        const char *const normal = "layout(location = 1) out highp vec4 xe_color_1;";
+        const char *normal_at = no_normal ? strstr(from, normal) : 0;
+        if (normal_at != 0 && normal_at < main_at) {
+            part(from, (GLint)(normal_at - from));
+            part("highp vec4 xe_color_1;", -1);
+            from = normal_at + strlen(normal);
+        }
         part(from, (GLint)(main_at - from));
-        part(before_main, -1);
-        part(replaced ? handheld_text : main_at, -1);
+        if (mediump)
+            part("\nprecision mediump float;", -1);
+        if (guard)
+            part("\n#define main xe_main_body", -1);
+        // XE_STATIC_FOLIAGE: the wind amplitude read ("xe_c_vs[251].xxxx", once in every foliage vertex shader) zero
+        const char *const wind = "xe_c_vs[251].xxxx";
+        const char *wind_at = static_foliage ? strstr(main_at, wind) : 0;
+        if (wind_at != 0) {
+            part(main_at, (GLint)(wind_at - main_at));
+            part("vec4(0.0)", -1);
+            part(wind_at + strlen(wind), -1);
+        } else {
+            part(replaced ? handheld_text : main_at, -1);
+        }
         part(epilogue, -1);
     }
     const GLuint s = g_gl.glCreateShader(type);
     g_gl.glShaderSource(s, count, parts, lengths); // GL copies the text
+    if (g->dump_sources[0] != 0) { // HALO3_GLES_DUMP_SOURCES: each stage's text as compiled (diff two builds' output)
+        char path[600];
+        snprintf(path, sizeof(path), "%s/%c%u_%016llx.glsl", g->dump_sources, type == GL_VERTEX_SHADER ? 'v' : 'f',
+                 shader->module_index, (unsigned long long)fnv64(0xcbf29ce484222325ull, defines, strlen(defines)));
+        if (FILE *f = fopen(path, "wb")) {
+            for (GLsizei i = 0; i < count; i++)
+                fwrite(parts[i], 1, lengths[i] >= 0 ? (size_t)lengths[i] : strlen(parts[i]), f);
+            fclose(f);
+        }
+    }
     shader_pack_module_release(shader->pack, shader->module_index);
     pthread_mutex_unlock(&g->pack_lock);
     g_gl.glCompileShader(s);
@@ -2947,38 +3050,67 @@ s_text *program_defines(s_gles *g, s_program *p)
     s_text *defines = (s_text *)calloc(1, sizeof(s_text));
     if (defines == 0)
         return 0;
+    // (each choice compile() acts on goes into p->options beside its define)
+    s_compile_options &options = p->options;
+    options = s_compile_options();
     defines->add("#define XE_LINKED 1\n");
-    if (p->variant == k_variant_opaque)
+    if (p->variant & k_variant_opaque) // (the handheld variant is 2: never with these bits)
         defines->add("#define XE_ALPHA_TEST 0\n");
+    if ((p->variant & k_variant_no_normal) && fragment != 0) {
+        defines->add("#define XE_NO_NORMAL_OUTPUT 1\n");
+        options.no_normal = true;
+    }
     // materials: IEEE multiplies for programs whose fragment shader is a material template's (zero_off_modules), the
     // min form for the rest (post-processing, where a NaN spreads)
     const bool material = module_bit(g->zero_off_modules, p->fragment);
     if (g->zero_rule == k_zero_rule_off || (g->zero_rule == k_zero_rule_materials && material)) {
         defines->add("#define XE_ZERO_RULE_OFF 1\n");
-        if (fragment != 0)
+        if (fragment != 0) {
             defines->add("#define XE_NAN_GUARD 1\n"); // compile(): the color outputs' NaNs become 0
+            options.nan_guard = true;
+        }
     } else if (g->zero_rule == k_zero_rule_min || g->zero_rule == k_zero_rule_materials)
         defines->add("#define XE_ZERO_RULE_MIN 1\n");
+    // HALO3_GLES_POST_GUARD: the other fragment shaders (post-processing, effects, the HUD) write no NaN or infinity.
+    // The bloom and exposure chain feeds itself frame to frame: on the Mali a few bad scene pixels from a run's
+    // in-game compiles (NaN, inf, ~65000) reached it and kept the whole run's picture blown out (the 1x1 luminance
+    // went negative); guarded, such a glitch fades in a frame or two.
+    if (g->post_guard && fragment != 0 && !options.nan_guard && p->variant != k_variant_handheld) {
+        defines->add("#define XE_POST_GUARD 1\n");
+        options.post_guard = true;
+    }
+    // HALO3_GLES_STATIC_FOLIAGE=<list>: the foliage vertex shaders (tools/highp_modules.py ... foliage vs) without
+    // their wind: compile() zeroes its amplitude, so the sway's two sines and phases die (the position path cost
+    // ~13 cycles a vertex against ~5.5 for a static mesh, in both geometry passes)
+    if (module_bit(g->static_foliage_modules, p->vertex)) {
+        defines->add("#define XE_STATIC_FOLIAGE 1\n");
+        options.static_foliage = true;
+    }
     // (the experiments that change programs get their own cache entries)
     if (g->experiment == k_experiment_flatfs)
         defines->add("#define XE_EXPERIMENT_FLATFS 1\n");
     if (g->experiment == k_experiment_flatlight && reads_gbuffer(p->fragment))
         defines->add("#define XE_EXPERIMENT_FLATLIGHT 1\n");
     // mediump: everywhere, or (materials) only the material templates': post-processing carries HDR values past
-    // mediump's 65504 (the Covenant's bloom chain filled with NaN / inf: screen-sized boxes). compile() reads it back.
-    if (g->mediump && (!g->mediump_materials || material) && !module_bit(g->highp_modules, p->fragment))
+    // mediump's 65504 (the Covenant's bloom chain filled with NaN / inf: screen-sized boxes)
+    if (g->mediump && (!g->mediump_materials || material) && !module_bit(g->highp_modules, p->fragment)) {
         defines->add("#define XE_EXPERIMENT_MEDIUMP 1\n");
-    if (g->mediump_varyings && material) // (compile() reads it back)
+        options.mediump = true;
+    }
+    if (g->mediump_varyings && material) {
         defines->add("#define XE_MEDIUMP_VARYINGS 1\n");
-    // the handheld lighting: its value the lightmap fetch (0: the neutral ambient of mode 2's other G-buffer readers);
-    // compile() reads it back for handheld_main; the revision re-keys the programs whenever handheld_main changes
-    // (the pipeline chose the variant: handheld_eligible)
-    const bool lightmapped = handheld_lightmapped(p->fragment);
-    if (p->variant == k_variant_handheld)
+        options.varyings = true;
+    }
+    // the handheld lighting: its value the lightmap fetch (0: the probe or neutral ambient of mode 2's other G-buffer
+    // readers); the revision re-keys the programs whenever handheld_main changes (the pipeline chose the variant:
+    // handheld_eligible)
+    if (p->variant == k_variant_handheld) {
+        options.handheld = true;
+        options.handheld_lightmap = handheld_lightmap(g, p->fragment);
         defines->add("#define XE_HANDHELD_LIGHTING %u\n#define XE_HANDHELD_REVISION %u\n"
                      "#define XE_HANDHELD_SH_SCALE %.4f\n#define XE_HANDHELD_AMBIENT %.4f\n",
-                     lightmapped ? g->handheld_lightmap : 0u, k_handheld_revision, g->handheld_sh_scale,
-                     g->handheld_ambient);
+                     options.handheld_lightmap, k_handheld_revision, g->handheld_sh_scale, g->handheld_ambient);
+    }
     if (p->spec != 0)
         add_vertex_spec(defines, *p->spec);
     if (compute != 0) {
@@ -2987,8 +3119,9 @@ s_text *program_defines(s_gles *g, s_program *p)
     } else {
         // the interface: the slots the vertex shader writes and the fragment shader reads, packed densely
         uint32_t connected = vertex->record.outputs & (fragment != 0 ? fragment->record.inputs : 0u);
-        if (p->variant == k_variant_handheld && fragment != 0)
-            connected &= handheld_inputs(g, fragment, lightmapped ? g->handheld_lightmap : 0u);
+        if (options.handheld && fragment != 0)
+            connected &= handheld_inputs(g, fragment);
+        p->connected = connected; // (link_program's rectangle-list geometry shader passes the same on)
         uint32_t location = 0;
         for (uint32_t n = 0; n < 32; n++)
             if (connected & (1u << n))
@@ -3096,8 +3229,7 @@ void link_program(s_gles *g, s_program *p, bool warming)
         GLuint shader;
         if (stage.type == GL_GEOMETRY_SHADER) {
             // the backend's own rectangle-list GS, not the pack's (rect_list_gs)
-            const uint32_t connected = vertex->record.outputs & (fragment != 0 ? fragment->record.inputs : 0u);
-            shader = rect_list_gs(defines->data, connected);
+            shader = rect_list_gs(defines->data, p->connected);
         } else if (stage.type == GL_FRAGMENT_SHADER &&
                    (g->experiment == k_experiment_flatfs ||
                     (g->experiment == k_experiment_flatlight && reads_gbuffer(fragment)))) {
@@ -3106,7 +3238,7 @@ void link_program(s_gles *g, s_program *p, bool warming)
                                                       "layout(location = 2) out vec4 c2;\nlayout(location = 3) out vec4 c3;\n"
                                                       "void main() { c0 = vec4(0.5); c1 = c0; c2 = c0; c3 = c0; }\n");
         } else {
-            shader = compile(g, stage.type, stage.shader, defines->data);
+            shader = compile(g, stage.type, stage.shader, defines->data, p->options);
         }
         if (shader == 0)
             break;
@@ -3466,9 +3598,15 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
     // (k_variant_opaque), if the fragment shader has one.
     const bool opaque = fragment != 0 && state != 0 && state->fragcoord_offset[0] == 0 &&
                         (fragment->record.flags & k_shader_pack_glsl_alpha_test) != 0;
-    const uint32_t variant = handheld_eligible(g, fragment, state) ? k_variant_handheld
-                             : opaque                              ? k_variant_opaque
-                                                                   : k_variant_emitted;
+    // HALO3_GLES_HANDHELD_ALBEDO: the albedo pass's material shaders (colour 1 the a2b10g10r10 normal, a depth buffer)
+    // without their normal output (k_variant_no_normal): the handheld lighting never reads the normals
+    const bool no_normal = g->handheld_albedo && fragment != 0 && state != 0 && state->color_attachment_count > 1 &&
+                           state->color_formats[1] == k_gpu_format_a2b10g10r10_unorm &&
+                           state->depth_format != k_gpu_format_undefined && module_bit(g->zero_off_modules, fragment) &&
+                           !reads_gbuffer(fragment);
+    const uint32_t variant = handheld_eligible(g, fragment, state)
+                                 ? k_variant_handheld
+                                 : (opaque ? k_variant_opaque : k_variant_emitted) | (no_normal ? k_variant_no_normal : 0u);
     s_program *program = program_for(g, vertex, geometry, fragment, 0, variant);
     if (program == 0)
         return 0;
@@ -3476,6 +3614,8 @@ s_gpu_pipeline *op_graphics_pipeline_create_stages(s_gpu_backend *gpu, const s_g
         link_listed_specializations(g, program);
     sync_worker(g);
     s_pipeline *pipeline = make_pipeline(g, program, k_gpu_bind_graphics, state);
+    if (pipeline != 0 && (variant & k_variant_no_normal) && variant != k_variant_handheld)
+        pipeline->state.blend[1].write_mask = 0; // (the normal target keeps its clear: the shader leaves output 1)
     // NOALBEDO with the handheld lighting: its draws test and write depth themselves (an equal test becomes less or
     // equal), the cost of a single geometry pass whose material shader would also compute the albedo
     if (pipeline != 0 && g->no_albedo && variant == k_variant_handheld) {
@@ -3909,6 +4049,44 @@ void clear_attachments(s_gles *g, const s_gpu_clear &clear, const int32_t *rect)
     sh.draw_fbo = fbo;
 }
 
+// A render target's first contents: zero (depth 1, stencil 0), on the recording thread before its first pass. GL
+// leaves new storage undefined; on the Mali, after a run's in-game compiles had freed the compiler's memory, new
+// targets held another allocation's bytes, and the parts of a target no pass ever draws (the bloom chain's borders)
+// kept that garbage (NaN, ~65000) on screen at the edges for the whole run.
+void clear_new_target(s_gles *g, s_image *image)
+{
+    image->needs_clear = 0;
+    if (image->target != GL_TEXTURE_2D)
+        return;
+    bind_scratch(g, GL_DRAW_FRAMEBUFFER, image, 0, 0);
+    if (g_gl.glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        return;
+    g_gl.glDisable(GL_SCISSOR_TEST);
+    if (image->format.cls == k_class_depth) {
+        g_gl.glDepthMask(GL_TRUE);
+        g_gl.glStencilMaskSeparate(GL_FRONT_AND_BACK, 0xffu);
+        if (image->format.format == GL_DEPTH_STENCIL)
+            g_gl.glClearBufferfi(GL_DEPTH_STENCIL, 0, 1.0f, 0);
+        else {
+            const GLfloat one = 1.0f;
+            g_gl.glClearBufferfv(GL_DEPTH, 0, &one);
+        }
+    } else {
+        g_gl.glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        if (image->format.cls == k_class_uint) {
+            const GLuint zero[4] = {};
+            g_gl.glClearBufferuiv(GL_COLOR, 0, zero);
+        } else if (image->format.cls == k_class_sint) {
+            const GLint zero[4] = {};
+            g_gl.glClearBufferiv(GL_COLOR, 0, zero);
+        } else {
+            const GLfloat zero[4] = {};
+            g_gl.glClearBufferfv(GL_COLOR, 0, zero);
+        }
+    }
+    g->shadow.valid = false; // (scissor, masks, the framebuffer: the next pass and draw set them again)
+}
+
 void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint32_t color_count, s_gpu_image *depth,
                             const s_gpu_clear *clear)
 {
@@ -3932,7 +4110,13 @@ void op_cmd_begin_rendering(s_gpu_backend *gpu, s_gpu_image *const *colors, uint
         first = d;
     if (first == 0)
         return;
+    for (uint32_t i = 0; i < count; i++)
+        if (c[i] != 0 && c[i]->needs_clear)
+            clear_new_target(g, c[i]);
+    if (d != 0 && d->needs_clear && ensure_storage(g, d))
+        clear_new_target(g, d);
     // (numbered in the frame: the albedo and lighting passes share their attachments)
+    g->pass_skipped = g->frame_passes < 32 && (g->skip_passes & (1u << g->frame_passes)) != 0;
     profile_begin(g, 1, "pass #%u %ux%u %s%s%s %s", g->frame_passes++, first->desc.width, first->desc.height,
                   c[0] != 0 ? gpu_format_name(c[0]->desc.format) : "-", count > 1 ? " +" : "",
                   count > 1 ? (count > 2 ? "2-3 more" : "1 more") : "", d != 0 ? gpu_format_name(d->desc.format) : "");
@@ -4536,11 +4720,13 @@ bool prepare_draw(s_gles *g)
         g->draws_skipped++;
         return false;
     }
-    // HALO3_GLES_NOALBEDO: the albedo pass's draws skipped (its attachments: color 1 a2b10g10r10 and a depth
-    // buffer): what a single geometry pass could save at most (the lighting pass reads stale buffers; on the
-    // Covenant it cost more: 137 vs 112 ms, the albedo pass is also the lighting pass's depth pre-pass)
-    if (g->no_albedo && g->attachment_count > 1 && g->attachments[1] != 0 &&
-        g->attachments[1]->desc.format == k_gpu_format_a2b10g10r10_unorm && g->rendering_depth != 0) {
+    // EXPERIMENT=skipdraws: no draw reaches GL (the game, the front end and the passes still run): the CPU floor.
+    // HALO3_GLES_NOALBEDO: the albedo pass's draws skipped (its attachments: color 1 a2b10g10r10 and a depth buffer):
+    // what a single geometry pass could save at most (the lighting pass reads stale buffers; with the handheld
+    // lighting its draws test and write depth themselves: 73.5 vs 74.8 ms in the Covenant)
+    if (g->experiment == k_experiment_skipdraws || g->pass_skipped ||
+        (g->no_albedo && g->attachment_count > 1 && g->attachments[1] != 0 &&
+         g->attachments[1]->desc.format == k_gpu_format_a2b10g10r10_unorm && g->rendering_depth != 0)) {
         g->draws_skipped++;
         return false;
     }
@@ -5710,8 +5896,20 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     g->spirv_test = getenv("HALO3_GLES_SPIRV") != 0 && getenv("HALO3_GLES_SPIRV")[0] == '1';
     if (const char *trace = getenv("HALO3_GLES_TRACE"))
         g->trace_frame = (uint32_t)strtoul(trace, 0, 10);
-    if (const char *stall = getenv("HALO3_GLES_STALL_FRAME"))
-        g->stall_frame = (uint32_t)strtoul(stall, 0, 10);
+    g->stall_frame = env_uint("HALO3_GLES_STALL_FRAME", 0);
+    for (const char *c = getenv("HALO3_GLES_SKIP_PASSES"); c != 0 && *c != 0;) { // "1,2": the passes' draws skipped
+        char *end = 0;
+        const unsigned long pass = strtoul(c, &end, 10);
+        if (end == c) {
+            c++;
+            continue;
+        }
+        if (pass < 32)
+            g->skip_passes |= 1u << pass;
+        c = end;
+    }
+    if (const char *dump = getenv("HALO3_GLES_DUMP_SOURCES"))
+        snprintf(g->dump_sources, sizeof(g->dump_sources), "%s", dump);
     if (const char *max = getenv("HALO3_GLES_TEXTURE_MAX"))
         g->texture_max = (uint32_t)strtoul(max, 0, 10);
     g->bc1_565 = env_flag("HALO3_GLES_BC1_565", true);
@@ -5765,7 +5963,7 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     g->log_links = env_flag("HALO3_GLES_LOG_LINKS", false);
     if (const char *experiment = getenv("HALO3_GLES_EXPERIMENT")) {
         static const char *const k_names[] = { "", "discard", "tiny", "noncoherent", "flatfs", "mediump", "occlusion",
-                                               "noalbedo", "flatlight" };
+                                               "noalbedo", "flatlight", "skipdraws" };
         for (uint32_t i = 1; i < sizeof(k_names) / sizeof(k_names[0]); i++)
             if (strcmp(experiment, k_names[i]) == 0)
                 g->experiment = i;
@@ -5779,9 +5977,13 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     const char *mediump = getenv("HALO3_GLES_MEDIUMP");
     g->mediump_materials = mediump != 0 && strcmp(mediump, "materials") == 0;
     g->mediump_varyings = env_flag("HALO3_GLES_MEDIUMP_VARYINGS", false);
-    // the material templates' modules: the zero rule's and both mediump settings
-    if ((g->zero_rule == k_zero_rule_materials || g->mediump_materials || g->mediump_varyings) &&
-        !load_module_list(getenv("HALO3_GLES_ZERO_OFF_LIST"), g->zero_off_modules)) {
+    g->handheld_albedo = env_flag("HALO3_GLES_HANDHELD_ALBEDO", false); // (needs the material list, as mode 2)
+    g->post_guard = env_flag("HALO3_GLES_POST_GUARD", true);
+    // the material templates' modules: the zero rule's and both mediump settings, and the handheld lighting's mode 2
+    // (handheld_eligible); loaded whenever given
+    const char *materials = getenv("HALO3_GLES_ZERO_OFF_LIST");
+    const bool materials_listed = materials != 0 && load_module_list(materials, g->zero_off_modules);
+    if ((g->zero_rule == k_zero_rule_materials || g->mediump_materials || g->mediump_varyings) && !materials_listed) {
         log_text("materials settings need HALO3_GLES_ZERO_OFF_LIST (a module list): zero rule min, mediump off\n");
         if (g->zero_rule == k_zero_rule_materials)
             g->zero_rule = k_zero_rule_min;
@@ -5792,20 +5994,19 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     if (const char *list = getenv("HALO3_GLES_HIGHP_LIST"))
         if (!load_module_list(list, g->highp_modules))
             log_text("HALO3_GLES_HIGHP_LIST: %s cannot be read\n", list);
+    if (const char *list = getenv("HALO3_GLES_STATIC_FOLIAGE"))
+        if (!load_module_list(list, g->static_foliage_modules))
+            log_text("HALO3_GLES_STATIC_FOLIAGE: %s cannot be read\n", list);
     g->vertex_spec = env_flag("HALO3_GLES_VERTEX_SPEC", false);
     g->rename = env_flag("HALO3_GLES_RENAME", false);
     g->bilinear = env_flag("HALO3_GLES_BILINEAR", false);
     g->no_compute = env_flag("HALO3_GLES_NO_COMPUTE", false);
     g->no_albedo = env_flag("HALO3_GLES_NOALBEDO", g->experiment == k_experiment_noalbedo); // (combines with others)
-    if (const char *handheld = getenv("HALO3_GLES_HANDHELD_LIGHTING"))
-        g->handheld_lighting = strtoul(handheld, 0, 10) >= 2 ? 2u : strtoul(handheld, 0, 10) == 1 ? 1u : 0u;
-    g->handheld_lightmap = 13;
-    g->handheld_sh_scale = getenv("HALO3_GLES_HANDHELD_SH_SCALE") ? (float)atof(getenv("HALO3_GLES_HANDHELD_SH_SCALE"))
-                                                                  : 0.5f; // (pi x Y00 = 0.886, 0.65 ran bright)
-    g->handheld_ambient = getenv("HALO3_GLES_HANDHELD_AMBIENT") ? (float)atof(getenv("HALO3_GLES_HANDHELD_AMBIENT"))
-                                                                : 0.5f;
-    if (const char *lm = getenv("HALO3_GLES_HANDHELD_LM"))
-        g->handheld_lightmap = strtoul(lm, 0, 10) == 12 ? 12u : 13u;
+    const uint32_t handheld = env_uint("HALO3_GLES_HANDHELD_LIGHTING", 0);
+    g->handheld_lighting = handheld < 2 ? handheld : 2u;
+    g->handheld_lightmap = env_uint("HALO3_GLES_HANDHELD_LM", 13) == 12 ? 12u : 13u;
+    g->handheld_sh_scale = env_float("HALO3_GLES_HANDHELD_SH_SCALE", 0.5f); // (pi x Y00 = 0.886, 0.65 ran bright)
+    g->handheld_ambient = env_float("HALO3_GLES_HANDHELD_AMBIENT", 0.5f);
     if (g->experiment == k_experiment_occlusion && (g->occlusion = (s_occlusion_stats *)calloc(1, sizeof(s_occlusion_stats))) != 0)
         g_gl.glGenQueries((GLsizei)k_occlusion_queries, g->occlusion->queries);
     snprintf(g->driver, sizeof(g->driver), "%s %s", (const char *)g_gl.glGetString(GL_RENDERER),
@@ -5842,8 +6043,8 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
                 c++;
             }
         }
-        if (g->profile.level != 1)
-            g->profile.level = 1; // (its report rotates the sets)
+        if (skip.set_count > 1)
+            g->profile.level = 1; // (its report rotates the sets; one set is skipped all run, timed by frame stats)
     }
     g->profile.current = -1;
     g_gl.glGenSamplers(1, &g->helper_sampler);

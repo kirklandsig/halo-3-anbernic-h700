@@ -6,6 +6,62 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-06 (overnight): 18 fps in the jungle, and the first-run corruption fixed
+
+| Sierra 117 jungle, 55.1 ms (18.1 fps) | The Covenant, 67.7 ms (14.8 fps) |
+| --- | --- |
+| ![Halo 3 Sierra 117 jungle on the Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 18 fps, 480x270](screenshots/jungle-2026-12-06.png) | ![Halo 3 The Covenant on the Anbernic RG CubeXX at 14.8 fps, 480x270](screenshots/covenant-2026-12-06.png) |
+
+**Numbers** (median frame time over the 10-frame windows after frame 1000, every shader program compiled; window
+worst as median / 95th percentile):
+
+| Scene | Last entry | Now | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- | --- |
+| Sierra 117 jungle | 61.1 ms | **55.1 ms** | **18.1** | 57.4 / 61.1 ms |
+| The Covenant | 74.8 ms | **67.7 ms** | **14.8** | 70.1 / 75.3 ms |
+
+**What helped:**
+
+- **The albedo pass no longer writes normals.** Halo 3's first geometry pass writes each surface's colour and its
+  normal-mapped normal; the simplified lighting never reads the normals. Compiled without that output, the albedo
+  shaders lose their bump-map sampling and maths (about 30-45% of their work in Arm's offline compiler), and the
+  vertex shaders lose the tangent frame they passed along. The Covenant went from 72.6 to 67.7 ms and the jungle from
+  60.6 to 55.1 ms, with no visible change.
+- **Half-precision interpolants for material shaders.** The Mali stores each vertex's outputs at their declared
+  precision, so this halves the bytes written and read back. With textures capped at 128 texels, half-precision
+  texture coordinates are precise enough. About 3%.
+
+**Where the time goes now.** Two experiments settled it:
+
+- With every draw call still issued to the driver but no rasterization, the game runs at its own 30 fps cap.
+  **The CPU side already fits 30 fps;** the whole remaining gap is the GPU's single shader core.
+- Skipping the albedo pass entirely saved only about 1 ms, because the lighting pass then loses its depth pre-pass.
+  So "draw everything once" is not the shortcut it looked like.
+
+By skipping one thing at a time: foliage costs 8.7 ms (mostly alpha-tested leaves overdrawing in the albedo pass),
+the water 3.7 ms, the HUD 1 ms, the final composite 0.4 ms. The rest is spread over many objects and the terrain.
+
+Tried and dropped: freezing the foliage's wind animation (cheaper vertex maths, no measurable gain) and trimming
+vertex outputs the simplified lighting never reads (the Mali's linker already does it).
+
+**Bug fixed: the first run after a shader change could be corrupted for the whole run.**
+
+| Before: shaders compiled during play | After the fix, same frame |
+| --- | --- |
+| ![Halo 3 on the Mali-G31: saturated colour blocks after shaders were compiled during play](screenshots/bug-first-run-2026-12-06.png) | ![The same frame after the fix: clean](screenshots/first-run-fixed-2026-12-06.png) |
+
+Shader programs the cache lacks are compiled during play, and on the handheld that left the picture covered in
+saturated colour blocks until the game was restarted. The PC never showed it, and a 10-second stall without a
+compile did not cause it either. Dumping every intermediate buffer showed the scene itself was fine: the damage was
+in the bloom and exposure chain, which holds a few NaN and infinite values and feeds them back every frame.
+
+The source: new render targets get memory the GPU driver just freed from the shader compiler, still holding its old
+bytes, and the bloom chain's textures have borders no pass ever draws. Every new render target is now cleared before
+its first use, and post-processing shaders now turn NaN into 0 and clamp infinities. Either fix alone was not
+enough; together, the same forced in-game compiles render cleanly.
+
+---
+
 ## 2026-12-05 (late night): a simplified handheld lighting model, 16 fps in the jungle
 
 | Original lighting: 83.2 ms (12.0 fps) | Handheld lighting: 61.1 ms (16.4 fps) |
