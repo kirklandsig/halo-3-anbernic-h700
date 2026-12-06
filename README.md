@@ -11,9 +11,9 @@ which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMas
 same way.
 
 - **Status (2026-12-06): in development, not playable yet.** On the handheld at 480x270 with the simplified
-  handheld renderer: the Sierra 117 jungle at **18.1 fps** (55 ms per frame), and the opening battle of The
-  Covenant, the harder benchmark, at **14.8 fps** (68 ms). That is up from 0.6 fps on the first day of tuning. The
-  goal is **30 fps including the lows**.
+  handheld renderer: the Sierra 117 jungle at **21.1 fps** (47 ms per frame), and the opening battle of The
+  Covenant, the harder benchmark, at **18.6 fps** (54 ms). That is up from 0.6 fps on the first day of tuning. The
+  goal is **30 fps including the lows**, then frame time to spend on sharper visuals.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -38,6 +38,11 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-06 (evening): 21 fps in the jungle, 18.6 in The Covenant; the water is back.** A Mali driver stall in the
+bloom and exposure chain left the GPU idle 16% of every frame: copies inside a render pass now leave the pass's
+framebuffer bound. Instanced trees and plants fade sooner, but never within 9 m of the camera. Fixed: draws after
+such a copy landed in the wrong texture, which hid the water and broke the bloom blur.
 
 **2026-12-06 (overnight): 18 fps in the jungle, 14.8 in The Covenant; the first-run corruption fixed.** The albedo
 pass no longer writes the normals the simplified lighting never reads (-7 to -9%), and material shaders pass
@@ -107,8 +112,10 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-05 | Jungle: GPU front end on its own thread, detail 0.18 | 12.0 | 83 ms (86) |
 | 2026-12-05 | Jungle: simplified handheld lighting | 16.4 | 61 ms (63) |
 | 2026-12-05 | The Covenant: the same | 13.4 | 75 ms (78) |
-| 2026-12-06 | Jungle: no normals in the albedo pass, half-precision interpolants | **18.1** | **55 ms (57)** |
-| 2026-12-06 | The Covenant: the same | **14.8** | **68 ms (70)** |
+| 2026-12-06 | Jungle: no normals in the albedo pass, half-precision interpolants | 18.1 | 55 ms (57) |
+| 2026-12-06 | The Covenant: the same | 14.8 | 68 ms (70) |
+| 2026-12-06 | Jungle: instance fades, bloom-chain copies without a driver stall | **21.1** | **47 ms (55)** |
+| 2026-12-06 | The Covenant: the same | **18.6** | **54 ms (60)** |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

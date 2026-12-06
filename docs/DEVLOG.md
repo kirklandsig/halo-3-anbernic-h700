@@ -6,6 +6,63 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-06 (evening): 21 fps in the jungle, 18.6 in The Covenant, and the water is back
+
+| Sierra 117 jungle, 47.4 ms (21.1 fps) | The Covenant, 53.9 ms (18.6 fps) |
+| --- | --- |
+| ![Halo 3 Sierra 117 jungle on the Anbernic RG CubeXX (Allwinner H700, Mali-G31) at 21 fps, 480x270](screenshots/jungle-2026-12-06-evening.png) | ![Halo 3 The Covenant on the Anbernic RG CubeXX at 18.6 fps, 480x270](screenshots/covenant-2026-12-06-evening.png) |
+
+**Numbers** (median frame time over the 10-frame windows after frame 1000; window worst as median / 95th percentile):
+
+| Scene | Last entry | Now | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- | --- |
+| Sierra 117 jungle | 55.1 ms | **47.4 ms** | **21.1** | 54.6 / 61.0 ms |
+| The Covenant | 67.7 ms | **53.9 ms** | **18.6** | 60.2 / 66.2 ms |
+
+**What helped:**
+
+- **A driver stall in the bloom and exposure chain, about 6 ms.** Halo 3's post-processing shrinks the frame to
+  120x68, 30x17, 8x4 and 1x1 pixels and back up, copying each small texture after every draw. The GPU counters said
+  the GPU sat idle 16% of every frame. A per-call timer on the render thread found one copy per frame blocking for
+  12-19 ms, inside `glBindFramebuffer`: the Mali driver waits for the GPU whenever a copy switches the draw
+  framebuffer away from a pass that is still open, so the GPU runs dry while the CPU waits. Small copies inside a
+  pass are now done with `glCopyTexSubImage2D` from a read framebuffer, leaving the pass's draw framebuffer bound:
+  the Covenant went from 59.9 to 53.9 ms and the GPU from 82% to 92% busy. (Renaming the textures, more frames in
+  flight and skipping the framebuffer invalidation all failed to move it. Doing the full-size copies the same way
+  was slower.)
+- **Trees and plants fade sooner, but not nearby.** The game's detail setting now has three separate parts:
+  decorators, instanced geometry and objects. Only instanced geometry pays: fading it at 12% of its distance cut the
+  Covenant from 66.9 to 60.0 ms and the jungle by about 5 ms. Halo 3 fades instances by their size on screen, so a
+  fern two metres away went too; instances within 9 m of the camera now keep their full fade range. The Covenant
+  loses a few distant pines.
+- **Foliage lighting tests depth for equality.** The simplified lighting had no alpha test, so pine-needle cards
+  repainted their transparent parts with the lighting of whatever was behind them (tree trunks looked brown instead of
+  dark). The foliage's lighting draws now test depth equal to the needles their first pass wrote. It costs nothing,
+  and the trunks look as they do with the original lighting.
+
+**Bug fixed: no water.**
+
+| Before: the lake drawn as a grey sheet | After the fix, same frame |
+| --- | --- |
+| ![Halo 3 The Covenant on the Mali-G31: the lake missing, a grey sheet](screenshots/covenant-water-bug-2026-12-06.png) | ![The same frame after the fix: water](screenshots/covenant-water-fixed-2026-12-06.png) |
+
+A copy inside a render pass binds its own framebuffer, and nothing bound the pass's framebuffer again. So the next
+draw in that pass rendered into the copy's destination, which was often the very texture it was sampling. That broke
+the water (the lake was a flat grey sheet) and threw away half of the bloom blur. The renderer now binds the pass's
+framebuffer again before every draw and clear. The water costs about 1.7 ms in the jungle, now that it is drawn.
+
+**Tried and dropped:**
+
+- **Merging the two geometry passes into one** (each mesh drawn once, its colour shader and lighting combined).
+  Once it rendered correctly it gained nothing, and it needed the slower alpha-tested lighting to be correct at all.
+- **Skipping the bloom and exposure chain.** The chain also computes the exposure, so the scene came out black.
+
+**Next.** Texture resolution costs no frame time on this GPU, only memory: 256- and 512-pixel textures ran at the
+same speed as today's 128 cap, and the jungle has room for 512. The aim is to reach 30 fps with headroom, then spend
+it on sharper visuals (texture resolution, anisotropic filtering, a higher render resolution).
+
+---
+
 ## 2026-12-06 (overnight): 18 fps in the jungle, and the first-run corruption fixed
 
 | Sierra 117 jungle, 55.1 ms (18.1 fps) | The Covenant, 67.7 ms (14.8 fps) |

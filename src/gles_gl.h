@@ -396,6 +396,7 @@ typedef void (*GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severi
     X(void, glBufferData, (GLenum, GLsizeiptr, const void *, GLenum)) \
     X(void, glBufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *)) \
     X(void, glCopyBufferSubData, (GLenum, GLenum, GLintptr, GLintptr, GLsizeiptr)) \
+    X(void, glCopyTexSubImage2D, (GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei)) \
     X(void, glBindBufferRange, (GLenum, GLuint, GLuint, GLintptr, GLsizeiptr)) \
     X(void, glBindBufferBase, (GLenum, GLuint, GLuint)) \
     X(void *, glMapBufferRange, (GLenum, GLintptr, GLsizeiptr, GLbitfield)) \

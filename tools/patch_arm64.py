@@ -1152,16 +1152,45 @@ patch('port/sdk/runtime/port_config.c',
        '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
        '                 (float)handheld_value("HALO3_DETAIL_SCALE", 100, 10, 100, decimal_of) / 100.0f)\n'
-       '// HALO3_LOD_SCALE (0.05..1): the LOD switch distances alone (default: the detail scale); fades keep theirs\n'
-       'HANDHELD_SETTING(float, port_config_lod_scale,\n'
-       '                 (float)handheld_value("HALO3_LOD_SCALE", (unsigned long)(port_config_detail_scale() * 100.0f + 0.5f),\n'
-       '                                       5, 100, decimal_of) / 100.0f)\n'))
+       '// The detail scale\'s parts (0.05..1, default: the detail scale): HALO3_LOD_SCALE the LOD switch distances alone\n'
+       '// (fades keep theirs); HALO3_DECORATOR_SCALE / INSTANCE_SCALE / OBJECT_SCALE one of its fades alone: decorators\n'
+       '// (grass), instanced geometry (the jungle\'s ferns, the Covenant\'s pines), objects\n'
+       'static float detail_part_of(const char *name)\n'
+       '{\n'
+       '    return (float)handheld_value(name, (unsigned long)(port_config_detail_scale() * 100.0f + 0.5f), 5, 100,\n'
+       '                                 decimal_of) / 100.0f;\n'
+       '}\n'
+       'HANDHELD_SETTING(float, port_config_lod_scale, detail_part_of("HALO3_LOD_SCALE"))\n'
+       'HANDHELD_SETTING(float, port_config_decorator_scale, detail_part_of("HALO3_DECORATOR_SCALE"))\n'
+       'HANDHELD_SETTING(float, port_config_instance_scale, detail_part_of("HALO3_INSTANCE_SCALE"))\n'
+       'HANDHELD_SETTING(float, port_config_object_scale, detail_part_of("HALO3_OBJECT_SCALE"))\n'
+       '// HALO3_INSTANCE_NEAR (world units, 0: off): instanced geometry this near keeps its full fade range\n'
+       'HANDHELD_SETTING(float, port_config_instance_near,\n'
+       '                 (float)handheld_value("HALO3_INSTANCE_NEAR", 0, 0, 100000, decimal_of) / 100.0f)\n'))
+# HALO3_INSTANCE_SCALE fades instances by screen size, so a fern two metres away went with the distant pines: within
+# HALO3_INSTANCE_NEAR world units of the camera an instance keeps its full fade range
+patch('tu/blamlibxbox/visibility_collection_structure.cpp',
+      ('#include <ppcintrinsics.h>\n',
+       '#include <ppcintrinsics.h>\n#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" float __cdecl port_config_instance_near(void); // HALO3_INSTANCE_NEAR (patch_arm64.py)\n#endif\n'),
+      ('   diameter=(long)((float)diameter*scale);\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '   const float near_units=port_config_instance_near();\n'
+       '   const real_point3d *eye=&view->render_camera_state.position;\n'
+       '   const float dx=geometry->world_bounding_sphere_center.x-eye->x,dy=geometry->world_bounding_sphere_center.y-eye->y,\n'
+       '               dz=geometry->world_bounding_sphere_center.z-eye->z,reach=near_units+geometry->world_bounding_sphere_radius;\n'
+       '   if(!(near_units>0.0f && dx*dx+dy*dy+dz*dz<reach*reach))\n'
+       '#endif\n'
+       '   diameter=(long)((float)diameter*scale);\n'))
 patch('tu/blamlibxbox/main_render.cpp',
       ('extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n#endif\n',
        'extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n'
        'extern "C" int __cdecl port_config_render_tier(void); // HALO3_RENDER_TIER (patch_arm64.py, handheld detail)\n'
        'extern "C" float __cdecl port_config_detail_scale(void); // HALO3_DETAIL_SCALE (ditto)\n'
-       'extern "C" float __cdecl port_config_lod_scale(void); // HALO3_LOD_SCALE (ditto)\n#endif\n'),
+       'extern "C" float __cdecl port_config_lod_scale(void); // HALO3_LOD_SCALE (ditto)\n'
+       'extern "C" float __cdecl port_config_decorator_scale(void); // HALO3_DECORATOR_SCALE (ditto)\n'
+       'extern "C" float __cdecl port_config_instance_scale(void); // HALO3_INSTANCE_SCALE (ditto)\n'
+       'extern "C" float __cdecl port_config_object_scale(void); // HALO3_OBJECT_SCALE (ditto)\n#endif\n'),
       ('    const s_player_tuning *tuning = &g_game_tuning_players[player_count - 1];\n',
        '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_render_tier() > player_count)\n'
        '        player_count = port_config_render_tier();\n#endif\n'
@@ -1170,13 +1199,15 @@ patch('tu/blamlibxbox/main_render.cpp',
        '    memcpy(&main_render_timing_settings(), tuning, sizeof(*tuning));\n'
        '#if !defined(_XBOX) || defined(__clang__)\n'
        '    // HALO3_DETAIL_SCALE (patch_arm64.py, handheld detail): fades and LOD switches nearer\n'
-       '    // HALO3_LOD_SCALE: the LOD switches alone (models drop detail sooner, nothing fades out sooner)\n'
-       '    const float detail = port_config_detail_scale(), lod = port_config_lod_scale();\n'
-       '    if (detail < 1.0f || lod < 1.0f) {\n'
+       '    // HALO3_LOD_SCALE: the LOD switches alone (models drop detail sooner, nothing fades out sooner);\n'
+       '    // HALO3_DECORATOR_SCALE / INSTANCE_SCALE / OBJECT_SCALE: one fade alone\n'
+       '    const float lod = port_config_lod_scale(), decorators = port_config_decorator_scale(),\n'
+       '                instances = port_config_instance_scale(), objects = port_config_object_scale();\n'
+       '    if (lod < 1.0f || decorators < 1.0f || instances < 1.0f || objects < 1.0f) {\n'
        '        s_player_tuning &settings = *(s_player_tuning *)&main_render_timing_settings();\n'
-       '        settings.decorator_distance_scale *= detail;\n'
-       '        settings.instance_fade_scale *= detail;\n'
-       '        settings.distance_scale *= detail;\n'
+       '        settings.decorator_distance_scale *= decorators;\n'
+       '        settings.instance_fade_scale *= instances;\n'
+       '        settings.distance_scale *= objects;\n'
        '        settings.lod_distance_scale *= lod;\n'
        '    }\n#endif\n}\n'))
 patch('tu/graphicslibxbox/render_lightmap_shadows.cpp',
