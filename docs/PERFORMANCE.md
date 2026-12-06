@@ -25,13 +25,17 @@
 | --- | --- | --- |
 | `HALO3_RESOLUTION` | 480x270 | internal resolution, scaled to the screen |
 | `HALO3_RENDER_TIER` | 4 | the game's 4-player split-screen detail row: decorators, LODs, decals, lights, shadows |
-| `HALO3_DETAIL_SCALE` | 0.25 | the row's fade and LOD distances scaled down |
-| `HALO3_DRAW_DISTANCE` | 1 | the original object and decorator distances |
+| `HALO3_DETAIL_SCALE` | 0.18 | the row's fade distances scaled down |
+| `HALO3_LOD_SCALE` | 0.1 | the LOD switch distances scaled down |
+| `HALO3_DRAW_DISTANCE` | 0.5 | half the object and decorator distances |
+| `HALO3_VK_THREAD` | 1 | the Xbox GPU front end and the GL calls on their own thread |
+| `HALO3_GLES_HANDHELD_LIGHTING` | 2 | the simplified lighting: albedo x lightmap or light probe, with fog |
+| `HALO3_GLES_TEXTURE_MAX` | 128 | textures capped at 128 texels (memory headroom) |
 | `HALO3_MOTION_BLUR` | 0 | no motion blur |
 | `HALO3_PARTICLES` | 0 | no particle systems (their GPU update needs compute shaders the Mali compiler cannot build yet) |
 | `HALO3_GLES_VERTEX_SPEC` | 1 | vertex shaders specialised per vertex layout |
 | `HALO3_GLES_ZERO_RULE` | materials | IEEE multiplies in material shaders, the Xbox zero rule in post-processing |
-| `HALO3_GLES_EXPERIMENT` | mediump | half-precision fragment shaders |
+| `HALO3_GLES_MEDIUMP` | materials | half-precision material shaders; post-processing stays full precision |
 | `HALO3_READBACK_LAG` | 1 | the exposure readback uses the previous finished frame |
 
 Results (2026-12-05 evening build):
@@ -41,6 +45,18 @@ Results (2026-12-05 evening build):
 | Sierra 117 jungle | 90.6 ms | 11.0 | 92.9 / 96.2 ms |
 | The Covenant, opening battle | 122.5 ms | 8.2 | 126.2 / 132.9 ms |
 | The Covenant, half draw distance, textures 128 (night) | 112.2 ms | 8.9 | 115.7 / 120.2 ms |
+
+Results (2026-12-05 late night, the settings above; the first row with `HALO3_GLES_HANDHELD_LIGHTING=0`):
+
+| Scene | Frame time | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- |
+| Sierra 117 jungle, original lighting | 83.2 ms | 12.0 | 85.8 / 90.9 ms |
+| Sierra 117 jungle, handheld lighting | 61.1 ms | 16.4 | 63.1 / 69.5 ms |
+| The Covenant, handheld lighting | 74.8 ms | 13.4 | 78.3 / 83.2 ms |
+
+Note: a run's numbers count only if every shader program was compiled before it. A program that cannot be compiled
+during play (too little free memory) has its draws skipped for that run, which makes the frame look cheaper than it
+is. Timing runs are therefore always a second start with a warm program cache.
 
 ## Where a frame goes
 

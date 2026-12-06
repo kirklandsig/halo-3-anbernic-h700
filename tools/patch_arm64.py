@@ -615,6 +615,14 @@ patch('port/shaders/shader_pack.cpp',
 
 patch('port/sdk/d3d/vulkan_device.cpp',
       ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'),
+      # The recording worker (HALO3_VK_THREAD: the game's render thread publishes packets, a worker runs the frontend
+      # and the backend) for the GLES backend too, opt-in with HALO3_VK_THREAD=1: the worker becomes the GL thread
+      # (it begins the frames), so the Mali driver's work leaves the game's render thread.
+      ('    const char *setting = getenv("HALO3_VK_THREAD");\n'
+       '    if (!g_vk || (setting && strcmp(setting, "0") == 0)) return;\n',
+       '    const char *setting = getenv("HALO3_VK_THREAD");\n'
+       '    if (setting && strcmp(setting, "0") == 0) return;\n'
+       '    if (!g_vk && !(setting && strcmp(setting, "1") == 0)) return; // (GLES: opt-in, the H700 port)\n'),
       ('    const uint32_t *offsets = cached.offsets;\n'
        '    const gpu_bind_group cset = g_xe_constant_set[g_vk ? gpu_fp_frame_index(g_vk) : gpu_frame_index(g_gpu)];\n',
        '    const uint32_t *offsets = cached.offsets;\n'
@@ -1143,12 +1151,17 @@ patch('port/sdk/runtime/port_config.c',
        'HANDHELD_SETTING(int, port_config_optional_resources,\n'
        '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
-       '                 (float)handheld_value("HALO3_DETAIL_SCALE", 100, 10, 100, decimal_of) / 100.0f)\n'))
+       '                 (float)handheld_value("HALO3_DETAIL_SCALE", 100, 10, 100, decimal_of) / 100.0f)\n'
+       '// HALO3_LOD_SCALE (0.05..1): the LOD switch distances alone (default: the detail scale); fades keep theirs\n'
+       'HANDHELD_SETTING(float, port_config_lod_scale,\n'
+       '                 (float)handheld_value("HALO3_LOD_SCALE", (unsigned long)(port_config_detail_scale() * 100.0f + 0.5f),\n'
+       '                                       5, 100, decimal_of) / 100.0f)\n'))
 patch('tu/blamlibxbox/main_render.cpp',
       ('extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n#endif\n',
        'extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n'
        'extern "C" int __cdecl port_config_render_tier(void); // HALO3_RENDER_TIER (patch_arm64.py, handheld detail)\n'
-       'extern "C" float __cdecl port_config_detail_scale(void); // HALO3_DETAIL_SCALE (ditto)\n#endif\n'),
+       'extern "C" float __cdecl port_config_detail_scale(void); // HALO3_DETAIL_SCALE (ditto)\n'
+       'extern "C" float __cdecl port_config_lod_scale(void); // HALO3_LOD_SCALE (ditto)\n#endif\n'),
       ('    const s_player_tuning *tuning = &g_game_tuning_players[player_count - 1];\n',
        '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_render_tier() > player_count)\n'
        '        player_count = port_config_render_tier();\n#endif\n'
@@ -1157,13 +1170,14 @@ patch('tu/blamlibxbox/main_render.cpp',
        '    memcpy(&main_render_timing_settings(), tuning, sizeof(*tuning));\n'
        '#if !defined(_XBOX) || defined(__clang__)\n'
        '    // HALO3_DETAIL_SCALE (patch_arm64.py, handheld detail): fades and LOD switches nearer\n'
-       '    const float detail = port_config_detail_scale();\n'
-       '    if (detail < 1.0f) {\n'
+       '    // HALO3_LOD_SCALE: the LOD switches alone (models drop detail sooner, nothing fades out sooner)\n'
+       '    const float detail = port_config_detail_scale(), lod = port_config_lod_scale();\n'
+       '    if (detail < 1.0f || lod < 1.0f) {\n'
        '        s_player_tuning &settings = *(s_player_tuning *)&main_render_timing_settings();\n'
        '        settings.decorator_distance_scale *= detail;\n'
        '        settings.instance_fade_scale *= detail;\n'
        '        settings.distance_scale *= detail;\n'
-       '        settings.lod_distance_scale *= detail;\n'
+       '        settings.lod_distance_scale *= lod;\n'
        '    }\n#endif\n}\n'))
 patch('tu/graphicslibxbox/render_lightmap_shadows.cpp',
       ('bool g_motion_blur_enabled = true;\n',

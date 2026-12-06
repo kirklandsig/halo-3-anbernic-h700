@@ -6,6 +6,52 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-05 (late night): a simplified handheld lighting model, 16 fps in the jungle
+
+| Original lighting: 83.2 ms (12.0 fps) | Handheld lighting: 61.1 ms (16.4 fps) |
+| --- | --- |
+| ![Halo 3 Sierra 117 jungle on the Anbernic RG CubeXX (Mali-G31) with Halo 3's original per-pixel lighting, 480x270](screenshots/jungle-original-lighting-2026-12-05.png) | ![The same spot with the simplified handheld lighting: base colour times the baked lightmap, flatter and lighter](screenshots/jungle-handheld-lighting-2026-12-05.png) |
+
+**The first piece of the handheld renderer.** Halo 3 draws every opaque surface twice: an albedo pass that writes
+colours and normals, then a lighting pass whose material shaders do the expensive part (normal maps, specular,
+environment maps, the lightmap's directional terms). The handheld lighting, a switch in the GLES backend, compiles
+those lighting-pass shaders with a small generated replacement instead. The replacement:
+
+- reads the albedo the first pass wrote at the pixel;
+- multiplies it by the baked lightmap at the surface's lightmap coordinate, or for characters and objects by the
+  light probe's average colour;
+- keeps the game's fog;
+- writes the lighting pass's own output format, so everything after it (transparents, bloom, the HUD) is unchanged.
+
+Blended effect surfaces keep their original shaders: written opaque, they showed up as pale rectangles.
+
+**Numbers** (same build, same settings, only the switch changed; median frame time over the 10-frame windows after
+frame 1000, window worst as median / 95th percentile):
+
+| Scene | Lighting | Frame time | fps | Window worst (p50 / p95) |
+| --- | --- | --- | --- | --- |
+| Sierra 117 jungle | original | 83.2 ms | 12.0 | 85.8 / 90.9 ms |
+| Sierra 117 jungle | **handheld** | **61.1 ms** | **16.4** | 63.1 / 69.5 ms |
+| The Covenant | **handheld** | **74.8 ms** | **13.4** | 78.3 / 83.2 ms |
+
+![Halo 3 The Covenant on the Anbernic RG CubeXX with the handheld lighting at 13.4 fps: pines, rocks and the lake](screenshots/covenant-handheld-lighting-2026-12-05.png)
+
+The look is flatter and a little lighter than the original (no normal-mapped shading or specular highlights), but
+terrain, rocks, foliage, marines and weapons all read correctly. Also new since the last entry:
+
+- The Xbox GPU front end now runs on its own thread, beside the game.
+- Distant detail fades a little sooner. Nearby plants and logs are kept.
+
+**Known bug:** on the very first run after a shader change, programs that must be compiled during gameplay can leave
+the picture corrupted (saturated colour blocks) for that run. The next start loads them from the cache and is clean.
+The Mali-only trigger is being narrowed down: the PC renders the same compiles cleanly.
+
+**Next:** at 480x270 the GPU's single shader core spends about half its cycles on vertices, because every surface
+is still drawn twice. The vertex shaders now skip the outputs the simplified lighting never reads. The bigger step
+is drawing each surface once.
+
+---
+
 ## 2026-12-05 (night): The Covenant's white boxes fixed, 112 ms
 
 | Before: white and black boxes | After |
