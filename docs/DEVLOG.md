@@ -6,6 +6,57 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-07 (evening): Live playtest fixes, native 1:1 HUD/FOV, and bump-mapped L1-SH handheld lighting
+
+| Sierra 117, 320x320 1:1 High-Fidelity (bump + L1 SH + god-rays) | The Covenant, 320x320 1:1 High-Fidelity, 30.0 fps | Main Menu, 320x320 1:1, 30.0 fps |
+| --- | --- | --- |
+| ![Halo 3 Sierra 117 on RG CubeXX at 320x320 1:1 with bump-mapped L1-SH lighting and volumetric god-rays](screenshots/jungle-320x320-bump-2026-12-07.png) | ![Halo 3 The Covenant on RG CubeXX at 320x320 1:1 with bump-mapped lighting and ocean water at 30 fps](screenshots/covenant-320x320-bump-2026-12-07.png) | ![Halo 3 Main Menu on RG CubeXX at 320x320 1:1 at 30 fps with zero artifacts](screenshots/mainmenu-320x320-2026-12-07.png) |
+
+First interactive playtesting on the Anbernic RG CubeXX surfaced real gameplay bugs and visual feedback that benchmark
+loops hadn't caught: an AI jump crash, three horizontal black lines on the Main Menu, built-in H700 gamepad layout
+differences, overly flat ground/tree lighting from the Stage 36 albedo-only pass, and Marines fading out too close to
+the player. Every item was root-caused and fixed on hardware:
+
+- **ARM64 ABI jump crash (`actor_moving.cpp`, `campaign_metagame.cpp`):** Two `extern "C"` definitions declared unused
+  `float`/`bool` parameters as `long`. On x86_64 Windows ABI, integer and float registers share argument slots 0..3 so
+  the mismatch is harmless; on ARM64, integer (`x0..x7`) and FP (`v0..v7`) banks are separate, shifting the trailing
+  output pointer (`real_vector3d *out_vector`) into the wrong register and dereferencing `NULL` whenever any AI biped
+  jumped. Fixing the signatures eliminated the freeze completely.
+- **Anbernic H700 XX gamepad & quit hotkey (`input_linux.c`, Knulli launcher):** The built-in H700 `gpio_keys` driver
+  maps thumbsticks to `ABS_Z/RX/RY/RZ` (no `ABS_X/Y`) and buttons sequentially across `304..316`. Auto-detecting the
+  H700 controller maps every button and stick to its physical Xbox 360 position, and a lightweight evdev watcher exits
+  cleanly on `MENU + START` or `SELECT + START`.
+- **Subpixel `glViewport` & `xe_ndc_offset` fix:** `glViewport` accepts integer origins only, so rounding D3D9's `+0.5`
+  pixel-center offset clipped row/column 0 across every pass, causing horizontal black bands on the Main Menu and a
+  dark top/left shadow edge in 3D scenes. Flooring `glViewport` and folding the fractional subpixel offset into
+  `xe_system.ndc_offset` eliminated both artifacts cleanly.
+- **Bump-mapped & L1-SH handheld lighting (`HALO3_GLES_HANDHELD_BUMP=1`):** Re-enabled G-buffer normal (`tf11`) reads
+  in Pass 2 (`HALO3_GLSL_ROWS=2` binding `tf11` and `xe_fetch_derived[11]`), evaluating Halo 3's exact L1 spherical
+  harmonic directional lighting (`vec4(1.0, -N.y, N.z, -N.x)`) on probe-lit characters, trees, weapons, and vehicles,
+  calibrated directional bump relief on lightmapped terrain, and real volumetric mist/god-rays
+  (`HALO3_GLES_HANDHELD_FOG=0`). Adding `a2b10g10r10_unorm` to `handoff_color_snapshot` made the G-buffer normal resolve
+  zero-copy (`ho 8.0 rst 0.0`, 0 extra FBO copies), and lowering `HALO3_SHADOW_RES=512` cut shadow-map fillrate 4x.
+- **Native 1:1 square fullscreen HUD & diagonal FOV (`HALO3_HUD_FULL_HEIGHT=1`, `HALO3_FOV_SCALE=1.20`):** Anchors the
+  in-game HUD to the full vertical title-safe bounds on the RG CubeXX's 720x720 screen while scaling virtual HUD height
+  and `m_aspect_ratio` proportionally so icons, reticles, and the circular motion tracker stay exact 1:1 with zero
+  stretching, paired with diagonal FOV compensation inside `render_view_initialize_camera`.
+- **Actor draw-distance protection (`HALO3_ACTOR_SCALE`):** Keeps bipeds, vehicles, and giants visible at full combat
+  range while dropping distant actors to lower LOD and keeping scenery culling lean.
+- **GPU particle compute shaders (`665.comp` / `663.comp`):** Tested one-time offline precompilation with a temporary
+  1 GB loopback swapfile. `particle_spawn` (`665.comp`) compiled to a 95 KB Mali binary, while `particle_update`
+  (`663.comp`) exceeded 972 MB RAM + 1 GB swap and wedged swap I/O — confirming `HALO3_GLES_NO_COMPUTE=1` is required
+  on 1 GB H700 handhelds.
+
+**Measured on RG CubeXX (320x320 1:1 High-Fidelity, 256px textures, `HANDHELD_BUMP=1`, `HANDHELD_FOG=0`, `SHADOW_RES=512`, 0 skipped draws):**
+- **Main Menu:** **30.0 fps** (`33.33 ms` median)
+- **Opening Cutscene (`005_intro`):** **30.0 fps** (`33.33 ms` median, GPU 66%, 355 MB free)
+- **The Covenant (`100_citadel`):** **30.0 fps** (`33.32 ms` median, GPU 52%, 169 MB free)
+- **Sierra 117 (`010_jungle`):** **29.2 fps** (`33.3–33.8 ms`, GPU 77%) with `ACTOR_SCALE=0.05` (2x Stage 36 actor range),
+  or **23.7 fps** (`41.4 ms`, GPU 69%, 290 MB free) with `ACTOR_SCALE=0.28` (3.3x Stage 36 actor range)
+- **Sierra 117 at 360x360 1:1 Crisp (Stage 36 albedo + 256px textures):** **29.9 fps** (`33.42 ms`, GPU 78%)
+
+---
+
 ## 2026-12-07: 30 fps on both benchmarks (480x270 and 512x288)
 
 | Sierra 117 jungle, 512x288, 30.0 fps | The Covenant, opening battle, 512x288, 30.0 fps |

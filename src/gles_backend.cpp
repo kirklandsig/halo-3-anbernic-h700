@@ -508,6 +508,7 @@ GLint gl_address(uint32_t mode)
 }
 
 int32_t round_to_int(float value) { return value < 0.0f ? -(int32_t)(-value + 0.5f) : (int32_t)(value + 0.5f); }
+int32_t floor_to_int(float value) { const int32_t i = (int32_t)value; return (float)i > value ? i - 1 : i; }
 
 // ---- small containers ----
 
@@ -677,6 +678,7 @@ struct s_compile_options {
     bool static_foliage;       // XE_STATIC_FOLIAGE: the foliage vertex shader's wind amplitude (c251.x) zero
     bool handheld_opt;         // XE_HANDHELD_OPT: guarded degamma in handheld_main + SH .x-only outputs in VS
     bool handheld_fog;         // XE_HANDHELD_FOG: eye-distance fog in handheld_main (drops xe_l16/17 from VS)
+    bool handheld_bump;        // XE_HANDHELD_BUMP: G-buffer normal (tf11) L1 SH + directional bump relief in handheld_main
     uint32_t sh_x_mask;        // ... VS interpolant mask whose .yzw outputs are zeroed (handheld_opt + sh_ambient)
     bool no_vfetch_bounds;     // XE_NO_VFETCH_BOUNDS: skip per-word bounds checks on bound xe_attr_* fetches
     uint32_t vspec_bound_mask; // ... elements in vspec with a bound stream (stride != 0)
@@ -1186,6 +1188,7 @@ struct s_gles {
     float handheld_ambient;            // HALO3_GLES_HANDHELD_AMBIENT: the light where no probe or lightmap is found
     bool handheld_opt;                 // HALO3_GLES_HANDHELD_OPT=1: guarded degamma + SH .x-only VS outputs
     bool handheld_fog;                 // HALO3_GLES_HANDHELD_FOG=1: eye-distance fog in handheld_main (no VS fog)
+    bool handheld_bump;                // HALO3_GLES_HANDHELD_BUMP=1: G-buffer normal (tf11) L1 SH + bump relief in handheld_main
     bool no_vfetch_bounds;             // HALO3_GLES_NO_VFETCH_BOUNDS=1: drop bounds checks on bound xe_attr_*
     bool handheld_water;               // HALO3_GLES_HANDHELD_WATER=1: simplified water VS + FS
     bool early_alpha;                  // HALO3_GLES_EARLY_ALPHA=1: foliage albedo early discard before tf0/tf1
@@ -1737,7 +1740,7 @@ void apply_viewport_scissor(s_gles *g)
     // vertex and tiler work, few pixels); "flatfs" (link_program): every fragment shader a constant colour
     if (g->experiment == k_experiment_discard || g->experiment == k_experiment_tiny) {
         static bool discarding = false;
-        const bool big = g->rendering_width >= 400;
+        const bool big = g->rendering_width >= 240;
         if (g->experiment == k_experiment_discard && big != discarding) {
             if (big)
                 g_gl.glEnable(GL_RASTERIZER_DISCARD);
@@ -2865,7 +2868,8 @@ bool lightmap_coordinates(const char *body, const char *main_at, const char *dim
 // their .x are the per-channel DC terms. Finds per module the register whose .zwy meets each weight ("vec4 tA = rK;",
 // "vec4 tB = tA.zwyy;", a constant vector, one of its components splatted) and rK's interpolant. Writes
 // "vec3(xe_lR.x, xe_lG.x, xe_lB.x)" (and its interpolant bitmask in `sh_mask` if given); false: not found.
-bool sh_ambient(const char *body, const char *main_at, char *out, size_t size, uint32_t *sh_mask = 0)
+bool sh_ambient(const char *body, const char *main_at, char *out, size_t size, uint32_t *sh_mask = 0,
+                unsigned sh_idx[3] = 0)
 {
     const uint32_t k_weights[3] = { 0x3E59C27Fu, 0x3F371498u, 0x3D93D60Bu }; // R, G, B
     unsigned copy_t = ~0u, copy_r = ~0u, zwy_r = ~0u, const_t = ~0u, vals[4] = {};
@@ -2897,6 +2901,8 @@ bool sh_ambient(const char *body, const char *main_at, char *out, size_t size, u
     for (uint32_t i = 0; i < 3; i++)
         if (!register_interpolant(body, regs[i], &interpolants[i]))
             return false;
+    if (sh_idx != 0)
+        memcpy(sh_idx, interpolants, sizeof(interpolants));
     if (sh_mask != 0) {
         uint32_t m = 0;
         for (uint32_t i = 0; i < 3; i++)
@@ -2929,17 +2935,26 @@ const char *const k_handheld_fs_fog =
 // fetch, 0 for the probe or ambient light; `merged`: the albedo from the merged albedo shader, xe_albedo_main);
 // false: it lacks main, the fog interpolants, the albedo sampler, or a lightmap sampler or coordinate this needs.
 bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, bool merged = false, bool alpha = false,
-                   bool opt = false, bool fog_fs = false, uint32_t *sh_mask = 0, bool no_degamma = false)
+                   bool opt = false, bool fog_fs = false, uint32_t *sh_mask = 0, bool no_degamma = false,
+                   bool bump = false)
 {
     if (sh_mask != 0)
         *sh_mask = 0;
     // the atmosphere, as the lighting shaders end: colour x extinction (Color0) + inscatter (Color1). A module without
     // both keeps its own shader: drawn without its fog, distant geometry stood out of the sky as pale boxes.
     const char *main_at = strstr(body, "\nvoid main()");
-    char albedo[64];
+    char albedo[64], normal_buf[64] = "";
     if (main_at == 0 || strstr(body, " xe_l16;") == 0 || strstr(body, " xe_l17;") == 0 ||
         !declared_name(body, " xe_tf10_2d_s", albedo, sizeof(albedo)))
         return false;
+    const bool use_bump = bump && !merged && declared_name(body, " xe_tf11_2d_s", normal_buf, sizeof(normal_buf));
+    char read_nrm[256] = "";
+    if (use_bump)
+        snprintf(read_nrm, sizeof(read_nrm),
+                 "\tvec3 nrm = texelFetch(%s, ivec2(gl_FragCoord.xy), 0).xyz * 2.0 - 1.0;\n"
+                 "\tfloat nlen = dot(nrm, nrm);\n"
+                 "\tvec3 N = nlen > 1e-4 ? nrm * inversesqrt(nlen) : vec3(0.0, 0.0, 1.0);\n",
+                 normal_buf);
     // a sample's fetch-derived gamma decode, as the translated code does it (when the module has the decoder)
     const bool pwl = !no_degamma && strstr(body, "vec4 xe_pwl_gamma_to_linear(") != 0;
     auto degamma = [pwl, opt](char *to, size_t to_size, const char *v, uint32_t fetch) {
@@ -2959,9 +2974,10 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
     };
     char gamma_albedo[240];
     degamma(gamma_albedo, sizeof(gamma_albedo), "albedo", 10u);
-    // the light: the lightmap at the surface's lightmap coordinates; or (lightmap 0) the probe's DC terms for the
+    // the light: the lightmap at the surface's lightmap coordinates; or (lightmap 0) the probe's SH terms for the
     // probe-lit materials (sh_ambient, x XE_HANDHELD_SH_SCALE), else a neutral XE_HANDHELD_AMBIENT
-    char light[1300], probe[96];
+    char light[1500], probe[96];
+    unsigned sh_idx[3] = { 0, 0, 0 };
     if (lightmap != 0) {
         char stacked[64] = "", volume[64] = "", prefix[48], dimension[16], coordinates[96];
         snprintf(prefix, sizeof(prefix), " xe_tf%u_stacked_s", lightmap);
@@ -2983,13 +2999,34 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
         else
             snprintf(sample, sizeof(sample), "\tvec4 lm = %s;\n", stacked[0] != 0 ? from_stacked : from_volume);
         degamma(gamma_lm, sizeof(gamma_lm), "lm", lightmap);
-        snprintf(light, sizeof(light),
-                 "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n",
-                 coordinates, sample, gamma_lm, lightmap);
-    } else if (sh_ambient(body, main_at, probe, sizeof(probe), sh_mask)) {
-        snprintf(light, sizeof(light), "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n", probe);
+        if (use_bump)
+            snprintf(light, sizeof(light),
+                     "\tvec3 lmc = %s;\n%s%s%s"
+                     "\tfloat bk = 0.28 + 0.26 * clamp(N.z, -0.5, 1.0) + 0.60 * max(dot(N, vec3(0.55, 0.35, 0.76)), 0.0);\n"
+                     "\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y) * bk;\n",
+                     coordinates, sample, gamma_lm, read_nrm, lightmap);
+        else
+            snprintf(light, sizeof(light),
+                     "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n",
+                     coordinates, sample, gamma_lm, lightmap);
+    } else if (sh_ambient(body, main_at, probe, sizeof(probe), sh_mask, sh_idx)) {
+        if (use_bump)
+            snprintf(light, sizeof(light),
+                     "%s\tvec4 shN = vec4(1.0, -N.y, N.z, -N.x);\n"
+                     "\tvec3 sh_dc = max(vec3(xe_l%u.x, xe_l%u.x, xe_l%u.x), vec3(0.0));\n"
+                     "\tvec3 sh_l1 = max(vec3(dot(xe_l%u, shN), dot(xe_l%u, shN), dot(xe_l%u, shN)), sh_dc * 0.25);\n"
+                     "\tvec3 light = sh_l1 * XE_HANDHELD_SH_SCALE;\n",
+                     read_nrm, sh_idx[0], sh_idx[1], sh_idx[2], sh_idx[0], sh_idx[1], sh_idx[2]);
+        else
+            snprintf(light, sizeof(light), "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n", probe);
     } else {
-        snprintf(light, sizeof(light), "%s", "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n");
+        if (use_bump)
+            snprintf(light, sizeof(light),
+                     "%s\tfloat bk = 0.55 + 0.45 * clamp(N.z, -0.5, 1.0) + 0.45 * max(dot(N, vec3(0.55, 0.35, 0.76)), 0.0);\n"
+                     "\tvec3 light = vec3(XE_HANDHELD_AMBIENT) * bk;\n",
+                     read_nrm);
+        else
+            snprintf(light, sizeof(light), "%s", "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n");
     }
     // the albedo: the G-buffer's at the pixel; merged (HALO3_GLES_SINGLE_PASS), the albedo shader's colour output as
     // that unorm target would have kept it
@@ -3647,7 +3684,7 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
         if (handheld)
             replaced = handheld_main(body, options.handheld_lightmap, handheld_text, sizeof(handheld_text),
                                      options.albedo != 0, options.handheld_alpha, options.handheld_opt,
-                                     options.handheld_fog, 0, options.no_shader_degamma);
+                                     options.handheld_fog, 0, options.no_shader_degamma, options.handheld_bump);
         else if (fragment && options.handheld_water)
             replaced = handheld_water_fs_main(shader, body, handheld_text, sizeof(handheld_text),
                                               options.no_shader_degamma);
@@ -4305,6 +4342,10 @@ s_text *program_defines(s_gles *g, s_program *p)
             options.handheld_fog = true;
             defines->add("#define XE_HANDHELD_FOG 1\n");
         }
+        if (g->handheld_bump) {
+            options.handheld_bump = true;
+            defines->add("#define XE_HANDHELD_BUMP 2\n");
+        }
         // HALO3_GLES_SINGLE_PASS: the paired albedo draw's fragment shader merged in (compile(): albedo_text)
         if (is_merged(p->variant) && p->albedo != 0) {
             options.albedo = p->albedo;
@@ -4357,7 +4398,8 @@ s_text *program_defines(s_gles *g, s_program *p)
                      (options.handheld_alpha ? fragment->record.inputs : 0u); // (what its alpha test may read)
             if (options.handheld_fog && fragment->handheld_ok && !options.handheld_alpha && options.albedo == 0)
                 wanted &= ~((1u << 16) | (1u << 17));
-            if (options.handheld_opt && fragment->handheld_ok && !options.handheld_alpha && options.albedo == 0)
+            if (options.handheld_opt && !options.handheld_bump && fragment->handheld_ok && !options.handheld_alpha &&
+                options.albedo == 0)
                 options.sh_x_mask = fragment->handheld_sh_mask;
         }
         const uint32_t connected = vertex->record.outputs & wanted;
@@ -5625,7 +5667,7 @@ void op_cmd_copy_image(s_gpu_backend *gpu, s_gpu_image *source_handle, int32_t s
     if (g->skip_depth_copy && source->format.cls == k_class_depth)
         return;
     if (g->skip_normal_copy && source->desc.format == k_gpu_format_a2b10g10r10_unorm &&
-        g->handheld_lighting != 0 && source->desc.width >= 400)
+        g->handheld_lighting != 0 && source->desc.width >= 240)
         return;
     mark_read(g, source);
     if (g->profile.level != 0 && destination->read_frame + 60 < g->frame_serial) {
@@ -5739,9 +5781,11 @@ void op_cmd_set_viewport(s_gpu_backend *gpu, float x, float y, float width, floa
                          float max_depth)
 {
     s_gles *g = self_of(gpu);
-    // D3D's top-left origin is GL's window origin here: the shaders flip y, so row 0 of every target is the top
-    g->viewport[0] = round_to_int(x);
-    g->viewport[1] = round_to_int(y);
+    // D3D's top-left origin is GL's window origin here: the shaders flip y, so row 0 of every target is the top.
+    // glViewport takes integer origins only; vulkan_device.cpp folds the fractional subpixel offset (x - floorf(x),
+    // y - floorf(y), typically D3D9's +0.5 pixel_center_offset) into xe_system.ndc_offset so row/col 0 are never clipped.
+    g->viewport[0] = floor_to_int(x);
+    g->viewport[1] = floor_to_int(y);
     g->viewport[2] = round_to_int(width);
     g->viewport[3] = round_to_int(height);
     g->depth_range[0] = min_depth;
@@ -6598,7 +6642,7 @@ void op_cmd_draw_indexed(s_gpu_backend *gpu, uint32_t index_count, uint32_t inst
         profile_index_range(g, offset, index_count);
     const double call = g->profile.level >= 2 ? now_ms() : 0.0;
     s_occlusion_stats *const occlusion = g->occlusion;
-    const bool counted = occlusion != 0 && g->state.depth_test && !g->state.depth_write && g->rendering_width >= 400 &&
+    const bool counted = occlusion != 0 && g->state.depth_test && !g->state.depth_write && g->rendering_width >= 240 &&
                          occlusion->used < k_occlusion_queries;
     if (counted)
         g_gl.glBeginQuery(GL_ANY_SAMPLES_PASSED, occlusion->queries[occlusion->used]);
@@ -7967,6 +8011,11 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     g->handheld_ambient = env_float("HALO3_GLES_HANDHELD_AMBIENT", 0.5f);
     g->handheld_opt = env_flag("HALO3_GLES_HANDHELD_OPT", false);
     g->handheld_fog = env_flag("HALO3_GLES_HANDHELD_FOG", false);
+    g->handheld_bump = env_flag("HALO3_GLES_HANDHELD_BUMP", false);
+    if (g->handheld_bump) {
+        g->handheld_albedo = false;
+        g->skip_normal_copy = false;
+    }
     g->no_vfetch_bounds = env_flag("HALO3_GLES_NO_VFETCH_BOUNDS", false);
     g->handheld_water = env_flag("HALO3_GLES_HANDHELD_WATER", false);
     g->early_alpha = env_flag("HALO3_GLES_EARLY_ALPHA", false);
@@ -7995,7 +8044,7 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
         snprintf(g->cache_dir, sizeof(g->cache_dir), "%s/gles_programs", data);
     if (g->cache_dir[0] != 0 && mkdir(g->cache_dir, 0755) != 0 && errno != EEXIST)
         g->cache_dir[0] = '\0';
-    g->compile_min_mb = 320;
+    g->compile_min_mb = g->no_compute ? 128u : 320u;
     if (const char *mb = getenv("HALO3_GLES_COMPILE_MIN_MB"))
         g->compile_min_mb = (uint32_t)strtoul(mb, 0, 10);
     g->allocator_reports = env_flag("HALO3_GLES_MEMORY", false);

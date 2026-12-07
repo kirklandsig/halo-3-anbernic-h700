@@ -43,9 +43,23 @@
 | `HALO3_GLES_HANDHELD_OPT` / `FOG` / `WATER` / `EARLY_ALPHA` / `NO_TRANS_LIGHTS` / `NO_VFETCH_BOUNDS` | 1 | handheld shader simplifications (eye-distance fog, lightweight water, early foliage discard, trimmed transparent loops) |
 | `HALO3_HW_SRGB_TEX` / `NO_SHADER_DEGAMMA` / `ALBEDO_TRIM_VARYINGS` | 1 / 2 / 1 | hardware sRGB textures, software degamma stripped in materials & post/HUD, dead albedo varyings trimmed |
 | `HALO3_GLSL_ROWS` / `FAST_BINDS` / `FAST_PRESENT` | 2 / 1 / 2 | live GLSL UBO row & Pass-1/2 fetch pruning, cached binary introspection & shared VBOs, textured present |
-| `HALO3_GLES_COPY_TEXSUB` / `SKIP_NORMAL_COPY` / `SKIP_DEPTH_COPY` / `RENAME` / `BLOOM_HANDOFF` | 1 / 1 / 1 / 1 / 4 | fast in-pass small copies, skip unread normal/depth resolves, rename full-res resolve destinations, 7 zero-extra-FBO bloom handoffs |
+| `HALO3_GLES_COPY_TEXSUB` / `SKIP_NORMAL_COPY` / `SKIP_DEPTH_COPY` / `RENAME` / `BLOOM_HANDOFF` | 1 / 1 / 1 / 1 / 4 | fast in-pass small copies, skip unread normal/depth resolves, rename full-res resolve destinations, 7–8 zero-extra-FBO handoffs |
+| `HALO3_GLES_HANDHELD_BUMP` / `HALO3_GLES_HANDHELD_FOG` | 1 / 0 (High-Fidelity) | G-buffer normal (`tf11`) L1-SH directional lighting + terrain bump relief with zero-copy `a2b10g10r10_unorm` normal handoff and real volumetric fog/god-rays |
+| `HALO3_HUD_FULL_HEIGHT` / `HALO3_FOV_SCALE` | 1 / 1.20 (1:1 displays) | full-height unstretched 1:1 HUD anchoring and diagonal FOV compensation on square screens (e.g. RG CubeXX 720x720) |
+| `HALO3_ACTOR_SCALE` / `HALO3_SHADOW_RES` / `HALO3_OPTIONAL_RESOURCES` | 0.05–0.28 / 512 / 0 | extended biped/vehicle draw distance with low-LOD far falloff, 512x512 shadow maps (-4x shadow fill), drop unused optional resources for RAM headroom |
 
-Results (2026-12-07, Stage 36, 0 skipped draws):
+Results (2026-12-07 evening — 1:1 High-Fidelity `HANDHELD_BUMP=1` + `HANDHELD_FOG=0` + `TEX256` + `SHADOW_RES=512`, 0 skipped draws):
+
+| Scene & preset | Window p50 | fps | Mali GPU active | Min free RAM |
+| --- | --- | --- | --- | --- |
+| **Main Menu, 320x320 1:1 High-Fidelity** | **33.33 ms** | **30.0** | — | — |
+| **Opening Cutscene (`005_intro`), 320x320 1:1 High-Fidelity** | **33.33 ms** | **30.0** | **66%** | **355 MB** |
+| **The Covenant (`100_citadel`), 320x320 1:1 High-Fidelity** | **33.32 ms** | **30.0** | **52%** | **169 MB** |
+| **Sierra 117 (`010_jungle`), 320x320 1:1 High-Fidelity (`ACTOR_SCALE=0.05`)** | **33.78 ms** | **29.2** | **77%** | ~290 MB |
+| **Sierra 117 (`010_jungle`), 320x320 1:1 High-Fidelity (`ACTOR_SCALE=0.28`)** | **41.39 ms** | **23.7** | **69%** | **290 MB** |
+| **Sierra 117 (`010_jungle`), 360x360 1:1 Crisp (albedo + 256px textures)** | **33.42 ms** | **29.9** | **78%** | ~300 MB |
+
+Results (2026-12-07, Stage 36 widescreen baseline, 0 skipped draws):
 
 | Scene & resolution | Window p50 | Window avg | fps | Worst window p50 | Mali GPU active | Min free RAM |
 | --- | --- | --- | --- | --- | --- | --- |

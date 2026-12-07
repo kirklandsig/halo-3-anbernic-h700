@@ -10,12 +10,11 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-07): 30 fps reached on both benchmarks; moving into playtesting and packaging.** On the handheld
-  at 480x270 with the simplified handheld renderer: the Sierra 117 jungle at **30.0 fps** (33.3 ms per frame, GPU 83%
-  busy), and the opening battle of The Covenant, the harder benchmark, at **30.0 fps** (33.2 ms median, 33.3 ms window
-  average). At **512x288** (+14% sharper pixels): **30.0 fps** in the jungle (33.9 ms worst window) and **29.95 fps** in
-  The Covenant. That is up from 0.6 fps on the first day of tuning. Next: full-game playtesting (controls, audio, menus,
-  more levels) and PortMaster packaging.
+- **Status (2026-12-07): Playable on RG CubeXX — native 1:1 square fullscreen, bump-mapped L1-SH lighting, volumetric god-rays, and 30 fps.**
+  - **1:1 High-Fidelity (`320x320` on RG CubeXX 720x720, bump maps + L1 SH directional lighting + real volumetric fog/god-rays + 256px textures + native unstretched 1:1 HUD):** **30.0 fps** on Main Menu, Opening Cutscene (`005_intro`), and The Covenant (`100_citadel`, GPU 52% busy), and **29.2 fps** (`33.8 ms`, GPU 77%) in Sierra 117 (`23.7 fps` with 3.3× extended distant Marine draw distance).
+  - **1:1 Crisp (`360x360`, 256px textures, simplified albedo):** **29.9 fps** (`33.4 ms`, GPU 78%) in Sierra 117.
+  - **16:9 Widescreen (`480x270` / `512x288`, simplified albedo):** **30.0 fps** in Sierra 117 (`33.3 ms`) and **30.0 / 29.95 fps** in The Covenant (`33.2 / 33.4 ms`).
+  - Built-in Anbernic H700 XX controls, audio, rumble, and clean `MENU + START` quit are all working on hardware. Next: wider campaign playtesting and PortMaster packaging.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -40,6 +39,15 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-07 (evening): Live playtest fixes, native 1:1 square HUD/FOV, and bump-mapped L1-SH lighting.** First
+interactive playtesting on the RG CubeXX surfaced an ARM64 ABI jump crash (`actor_moving.cpp`, `campaign_metagame.cpp`),
+Anbernic H700 built-in gamepad mapping differences, horizontal Main Menu lines from integer `glViewport` rounding, flat
+albedo-only lighting, and short Marine draw distance. Fixing all of them plus adding `HALO3_GLES_HANDHELD_BUMP=1`
+(on-chip G-buffer normal `tf11` with zero-copy `a2b10g10r10_unorm` handoff, exact Halo 3 L1 SH directional lighting,
+calibrated terrain bump relief, and real volumetric god-rays), native unstretched 1:1 HUD anchoring, diagonal FOV
+compensation, `HALO3_ACTOR_SCALE`, and `HALO3_SHADOW_RES=512` brings **320x320 1:1 High-Fidelity** to **30.0 fps** on
+Main Menu, Opening Cutscene, and The Covenant, and **29.2 fps** in Sierra 117 (**29.9 fps** at 360x360 1:1 Crisp).
 
 **2026-12-07: 30 fps on both benchmarks, and headroom for 512x288.** A sequence of GPU shader passes (removing the
 bloom-source PWL decode/encode passes, eye-distance fog, simplified water, early alpha discard on foliage, hardware sRGB
@@ -87,6 +95,10 @@ half-precision overflow. Both are being worked on.
 ## Screenshots
 
 Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the handheld render, shown 2x).
+
+| Sierra 117, 320x320 1:1 High-Fidelity (bump + L1 SH + god-rays) | The Covenant, 320x320 1:1 High-Fidelity, 30.0 fps | Main Menu, 320x320 1:1, 30.0 fps |
+| --- | --- | --- |
+| ![Halo 3 Sierra 117 on RG CubeXX at 320x320 1:1 with bump-mapped L1-SH lighting and volumetric god-rays](docs/screenshots/jungle-320x320-bump-2026-12-07.png) | ![Halo 3 The Covenant on RG CubeXX at 320x320 1:1 with bump-mapped lighting and ocean water at 30 fps](docs/screenshots/covenant-320x320-bump-2026-12-07.png) | ![Halo 3 Main Menu on RG CubeXX at 320x320 1:1 at 30 fps](docs/screenshots/mainmenu-320x320-2026-12-07.png) |
 
 | Sierra 117 jungle, 512x288, 30.0 fps (2026-12-07) | The Covenant, opening battle, 512x288, 30.0 fps (2026-12-07) |
 | --- | --- |
