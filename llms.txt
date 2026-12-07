@@ -3,7 +3,7 @@
 > A native ARM64 (AArch64) port of the Halo 3 decompilation (https://github.com/summers-aaron/halo-3) to handhelds
 > built on the Allwinner H700 (Anbernic RG CubeXX, RG35XX Plus / H / SP / 2024, RG40XX H / V, RG34XX, RG28XX). The
 > game runs as native code on the Cortex-A53 cores and draws through a new OpenGL ES 3.2 renderer for the Mali-G31
-> GPU: no emulation, no Xenia, no Box64, no Wine. In development: not playable yet, no release. Source code, tools
+> GPU: no emulation, no Xenia, no Box64, no Wine. Playable in active development on the RG CubeXX (no release zip yet). Source code, tools
 > and documentation only; players will need their own copy of the Xbox 360 game. CC0 1.0 for the project's own work.
 
 ## Key facts
@@ -17,14 +17,12 @@
 - Distribution plan: a PortMaster-format zip for Knulli, muOS, ROCKNIX and other H700 firmware, as for the Halo CE
   port (https://github.com/kirklandsig/halo-ce-anbernic-rg35xx).
 
-## Frame rate (RG CubeXX, last updated 2026-12-07)
+## Frame rate (RG CubeXX, last updated 2026-12-07 evening)
 
-- Sierra 117 jungle at 480x270, handheld detail settings and the simplified handheld renderer: **30.0 fps** (33.3 ms per
-  frame, Mali GPU 83% active); at **512x288** (+14% pixels): **30.0 fps** (33.3 ms median, 33.9 ms worst window, GPU 89%).
-- The Covenant, opening battle (the harder benchmark): **30.0 fps** at 480x270 (33.2 ms median, 33.3 ms avg, 35.3 ms
-  worst window); at **512x288**: **29.95 fps** (33.4 ms median, GPU 93%, 101 MB free RAM).
-- Up from 0.6 fps on the first day of tuning and 12.0 fps with Halo 3's original lighting. Next: interactive playtesting
-  (controls, audio, menus, more campaign levels) and PortMaster packaging.
+- **1:1 High-Fidelity (`320x320` on RG CubeXX 720x720, bump-mapped terrain + L1 SH directional lighting + real volumetric fog/god-rays + 256px textures + native unstretched 1:1 HUD):** **30.0 fps** on Main Menu, Opening Cutscene (`005_intro`), and The Covenant (`100_citadel`, GPU 52% active), and **29.2 fps** (`33.8 ms`, GPU 77%) in Sierra 117 (`23.7 fps` with 3.3x extended Marine draw distance).
+- **1:1 Crisp (`360x360`, 256px textures, simplified albedo):** **29.9 fps** (`33.4 ms`, GPU 78%) in Sierra 117.
+- **16:9 Widescreen (`480x270` / `512x288`, simplified albedo):** **30.0 fps** in Sierra 117 (`33.3 ms`) and **30.0 / 29.95 fps** in The Covenant (`33.2 / 33.4 ms`).
+- Up from 0.6 fps on the first day of tuning and 12.0 fps with Halo 3's original lighting. Built-in Anbernic H700 XX controls, audio, rumble, and `MENU + START` clean quit are working on hardware; next: wider campaign playtesting and PortMaster packaging.
 
 ## Documentation
 
