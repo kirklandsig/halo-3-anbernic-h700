@@ -41,6 +41,13 @@ They answer "is it vertex or fragment bound?" without guessing.
   draw becomes its own pass. Time whole passes, or leave content out for a few frames and see what it saves.
 - **Program compilation is slow and memory-hungry:** 1-3 s per program, and very large shaders can need hundreds of
   MB. Cache program binaries (glGetProgramBinary) and compile ahead of play.
+- **In-flight FBO queue depth (~12–13 passes/frame):** Exceeding ~12–13 `begin_rendering` FBO passes in a frame causes
+  `glBindFramebuffer` around pass 13 to synchronously block the CPU thread for 3–7 ms waiting for earlier passes to
+  drain, even when every target is renamed to a fresh texture and zero new FBOs are created. Keep multi-draw bloom
+  passes combined (using `glCopyTexSubImage2D` for mid-pass copies) and only hand off pass-ending resolves.
+- **Cached program binaries support full introspection:** `glGetActiveUniform`, `glGetActiveAttrib`, and
+  `glGetActiveUniformBlockiv` work accurately after `glProgramBinary`, allowing the backend to skip dead texture units,
+  unused vertex attributes, and dead UBO slots (cutting per-draw GL traffic by ~35–50%).
 
 ## Shader costs
 
@@ -49,5 +56,8 @@ They answer "is it vertex or fragment bound?" without guessing.
 - **`discard` disables early depth writes** (forward pixel kill): compile it out where the draw does not alpha-test.
 - **Run-time decoding is expensive.** Specialising vertex shaders on their vertex layout as compile-time constants
   cut vertex cycles about 3x.
+- **Hardware sRGB beats software degamma decisively.** Uploading sRGB textures as `GL_SRGB8_ALPHA8` /
+  `GL_COMPRESSED_SRGB8_ETC2` and stripping software PWL degamma saves cycles across both materials and post-processing
+  (in `malioc`, bloom downsample/blur passes drop 4x–10x in cycles and halve register count, doubling warp occupancy).
 - Emulating the Xbox's "0 × anything = 0" with `min(abs(a), abs(b)) == 0 ? 0 : a * b` costs 15-25% of a heavy
   shader's cycles; use it only where NaN would show.

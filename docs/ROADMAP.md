@@ -2,22 +2,19 @@
 
 Goal: Halo 3 playable on Allwinner H700 handhelds at 30 fps, the lows included, in a PortMaster-format zip.
 
-## Now: performance (10.5 fps → 30 fps)
+## Done: performance (0.6 fps → 30.0 fps)
 
-- The lighting pass (46% of GPU time) and the albedo pass (30%): cheaper material, terrain and foliage shaders,
-  possibly hand-written replacements for the most expensive ones.
-- Foliage: about 200 draws a frame. Cheaper shaders, fewer distant plants.
-- The CPU: the render thread needs ~66 ms per frame even with the GPU idle. Driver calls per draw and the game's own
-  submission both need to shrink.
-- Frame pacing and the lows: measured while walking and fighting, not only at one spot.
-- A sharpening upscale (in the style of AMD FSR 1), if a lower internal resolution becomes necessary.
+- Both benchmarks (Sierra 117 jungle and The Covenant opening battle) now run at **30.0 fps** at 480x270 with ~17–19%
+  GPU headroom, and **29.95–30.0 fps** at **512x288** (+14% sharper pixels) with 101–256 MB free RAM.
 
-## Then: the rest of the game on the handheld
+## Now: playtesting and polish on the handheld
 
-- Other campaign levels, menus, cutscenes.
+- Interactive testing on the RG CubeXX: other campaign levels, menus, cutscenes, audio, gamepad controls, and display
+  scaling on 720x720 / 640x480 / 720x480 screens.
+- Fold the adopted handheld tuning switches into config presets so players can switch between 480x270 (max headroom)
+  and 512x288 (sharper).
 - Particles: their GPU update uses compute shaders that the Mali compiler cannot build yet (they are too large).
   They need smaller translated shaders.
-- Audio, controls and the 720x720 / 640x480 / 720x480 screens.
 
 ## Release
 

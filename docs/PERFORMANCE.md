@@ -19,26 +19,45 @@
 - **No profiler in timing runs.** The renderer's pass profiler (`HALO3_GLES_PROFILE`) calls glFinish at each pass
   boundary, so it serialises the CPU and the GPU. It is used only to split a frame, never for frame rates.
 
-## Current settings (2026-12-05)
+## Current settings (2026-12-07)
 
 | Setting | Value | What it does |
 | --- | --- | --- |
-| `HALO3_RESOLUTION` | 480x270 | internal resolution, scaled to the screen |
+| `HALO3_RESOLUTION` | 480x270 (or 512x288) | internal resolution, scaled to the screen (`512x288`: +14% sharper pixels at ~30 fps) |
 | `HALO3_RENDER_TIER` | 4 | the game's 4-player split-screen detail row: decorators, LODs, decals, lights, shadows |
 | `HALO3_DETAIL_SCALE` | 0.18 | the row's fade distances scaled down |
 | `HALO3_LOD_SCALE` | 0.1 | the LOD switch distances scaled down |
+| `HALO3_INSTANCE_SCALE` / `NEAR` | 0.12 / 3 | instanced trees/plants fade sooner beyond 9 m |
 | `HALO3_DRAW_DISTANCE` | 0.5 | half the object and decorator distances |
+| `HALO3_ANISOTROPY` | 4 | 4x anisotropic filtering (free on Mali-G31) |
 | `HALO3_VK_THREAD` | 1 | the Xbox GPU front end and the GL calls on their own thread |
-| `HALO3_GLES_HANDHELD_LIGHTING` | 2 | the simplified lighting: albedo x lightmap or light probe, with fog |
-| `HALO3_GLES_HANDHELD_ALBEDO` | 1 | the albedo pass without its normal output (the simplified lighting never reads it) |
+| `HALO3_GLES_HANDHELD_LIGHTING` | 2 | the simplified lighting: albedo x lightmap or light probe, with eye-distance fog |
+| `HALO3_GLES_HANDHELD_ALBEDO` | 1 | the albedo pass without its normal output |
 | `HALO3_GLES_MEDIUMP_VARYINGS` | 1 | material shaders' interpolants at half precision |
-| `HALO3_GLES_TEXTURE_MAX` | 128 | textures capped at 128 texels (memory headroom) |
-| `HALO3_MOTION_BLUR` | 0 | no motion blur |
-| `HALO3_PARTICLES` | 0 | no particle systems (their GPU update needs compute shaders the Mali compiler cannot build yet) |
+| `HALO3_GLES_TEXTURE_MAX` | auto | memory-adaptive texture cap (512 / 256 / 128 by free RAM) |
+| `HALO3_MOTION_BLUR` / `PARTICLES` | 0 / 0 | no motion blur or GPU particle updates |
 | `HALO3_GLES_VERTEX_SPEC` | 1 | vertex shaders specialised per vertex layout |
-| `HALO3_GLES_ZERO_RULE` | materials | IEEE multiplies in material shaders, the Xbox zero rule in post-processing |
-| `HALO3_GLES_MEDIUMP` | materials | half-precision material shaders; post-processing stays full precision |
-| `HALO3_READBACK_LAG` | 1 | the exposure readback uses the previous finished frame |
+| `HALO3_GLES_ZERO_RULE` / `MEDIUMP` | materials / materials | IEEE multiplies & half precision in materials; full precision + zero rule in post |
+| `HALO3_READBACK_LAG` | 1 | exposure readback uses the previous finished frame |
+| `HALO3_LOGICAL_EXCHANGE` / `GAMMA_SRGB` / `PWL_SHARE` | 1 / 1 / 1 | zero-copy view exchange, 8-bit sRGB gamma targets, PWL-coded bloom source |
+| `HALO3_GLES_HANDHELD_OPT` / `FOG` / `WATER` / `EARLY_ALPHA` / `NO_TRANS_LIGHTS` / `NO_VFETCH_BOUNDS` | 1 | handheld shader simplifications (eye-distance fog, lightweight water, early foliage discard, trimmed transparent loops) |
+| `HALO3_HW_SRGB_TEX` / `NO_SHADER_DEGAMMA` / `ALBEDO_TRIM_VARYINGS` | 1 / 2 / 1 | hardware sRGB textures, software degamma stripped in materials & post/HUD, dead albedo varyings trimmed |
+| `HALO3_GLSL_ROWS` / `FAST_BINDS` / `FAST_PRESENT` | 2 / 1 / 2 | live GLSL UBO row & Pass-1/2 fetch pruning, cached binary introspection & shared VBOs, textured present |
+| `HALO3_GLES_COPY_TEXSUB` / `SKIP_NORMAL_COPY` / `SKIP_DEPTH_COPY` / `RENAME` / `BLOOM_HANDOFF` | 1 / 1 / 1 / 1 / 4 | fast in-pass small copies, skip unread normal/depth resolves, rename full-res resolve destinations, 7 zero-extra-FBO bloom handoffs |
+
+Results (2026-12-07, Stage 36, 0 skipped draws):
+
+| Scene & resolution | Window p50 | Window avg | fps | Worst window p50 | Mali GPU active | Min free RAM |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Sierra 117 jungle, 480x270** | **33.33 ms** | **33.33 ms** | **30.0** | 34.5–35.9 ms | **83%** (~27.6 ms) | ~240 MB |
+| **The Covenant, 480x270** | **33.19 ms** | **33.30 ms** | **30.0** | **35.3 ms** | ~81% (~27 ms) | **84 MB** |
+| **Sierra 117 jungle, 512x288** | **33.29 ms** | **33.34 ms** | **30.0** | **33.9 ms** | **89%** (~29.6 ms) | **256 MB** |
+| **The Covenant, 512x288** | **33.39 ms** | **33.53 ms** | **29.95** | 37.8 ms | **93%** (~31.1 ms) | **101 MB** |
+| Sierra 117 jungle, 544x306 | 33.39 ms | 33.38 ms | 29.95 | 36.2 ms | 93% (~31.0 ms) | — |
+| The Covenant, 544x306 | 34.95 ms | 34.92 ms | 28.6 | 38.4 ms | 96% (~33.6 ms) | — |
+| The Covenant, 576x324 | 37.15 ms | 37.11 ms | 26.9 | 44.4 ms | ~100% | — |
+
+Historical progression (earlier builds):
 
 Results (2026-12-05 evening build):
 

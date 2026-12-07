@@ -6,6 +6,82 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-07: 30 fps on both benchmarks (480x270 and 512x288)
+
+| Sierra 117 jungle, 512x288, 30.0 fps | The Covenant, opening battle, 512x288, 30.0 fps |
+| --- | --- |
+| ![Halo 3 Sierra 117 jungle on the Anbernic RG CubeXX at 512x288, 30 fps](screenshots/jungle-512x288-2026-12-07.png) | ![Halo 3 The Covenant on the Anbernic RG CubeXX at 512x288, 30 fps](screenshots/covenant-512x288-2026-12-07.png) |
+
+**Numbers** (steady-state median across 10-frame windows after frame 1800, 0 skipped draws, visually verified against
+reference dumps):
+
+| Scene & resolution | Last entry | Now (window p50 / avg) | fps | Worst window p50 | Mali GPU active |
+| --- | --- | --- | --- | --- | --- |
+| Sierra 117 jungle, 480x270 | 47.4 ms | **33.33 / 33.33 ms** | **30.0** | 34.5–35.9 ms | **83%** (~27.6 ms) |
+| The Covenant, 480x270 | 53.9 ms | **33.19 / 33.30 ms** | **30.0** | 35.3 ms | ~81% (~27 ms) |
+| Sierra 117 jungle, **512x288** | — | **33.29 / 33.34 ms** | **30.0** | **33.9 ms** | **89%** (~29.6 ms) |
+| The Covenant, **512x288** | — | **33.39 / 33.53 ms** | **29.95** | 37.8 ms | **93%** (~31.1 ms) |
+| Sierra 117 / Covenant, 544x306 | — | 33.39 / 34.95 ms | 29.95 / 28.6 | 36.2 / 38.4 ms | 93% / 96% |
+| The Covenant, 576x324 | — | 37.15 ms | 26.9 | 44.4 ms | ~100% |
+
+The progression from 47.4 / 53.9 ms to 30.0 fps fell into two halves: cutting the Mali-G31's single shader core from
+~50 ms down to ~27 ms, and then cutting the Cortex-A53 recording thread from ~36 ms down to ~30 ms once the GPU was no
+longer the wall.
+
+**Part 1 — Getting the GPU below 30 ms (53.9 → 36.2 ms in The Covenant, 47.4 → 36.0 ms in the jungle):**
+
+- **Target formats and zero-copy views (`HALO3_LOGICAL_EXCHANGE=1`, `HALO3_GAMMA_SRGB=1`, `HALO3_PWL_SHARE=1`,
+  `HALO3_GLES_SKIP_NORMAL_COPY=1`):** Same-format logical target views exchange images instead of copying; gamma render
+  targets use 8-bit `GL_SRGB8_ALPHA8` instead of 16-bit linear; the bloom source stores Xbox PWL codes directly so its
+  decode/encode helper passes disappear; the unread G-buffer normal resolve is skipped. Together: 53.9 → **49.2 ms**
+  (Covenant) and 47.4 → **43.2 ms** (jungle).
+- **Handheld shader optimizations (`HANDHELD_OPT`, `HANDHELD_FOG`, `NO_VFETCH_BOUNDS`, `HANDHELD_WATER`, `EARLY_ALPHA`,
+  `NO_TRANS_LIGHTS`):** Eye-distance fog in the simplified lighting shader drops two fog interpolants; simplified water
+  replaces the heavy manual-fetch water shader; foliage albedo shaders test alpha and discard before detail math;
+  dynamic light loops are trimmed from blended transparents; bound vertex fetches skip per-word bounds checks. Together:
+  49.2 → **40.1 ms** (Covenant) and 43.2 → **40.0 ms** (jungle).
+- **Hardware sRGB decoding and albedo varying trimming (`HALO3_HW_SRGB_TEX=1`, `HALO3_GLES_NO_SHADER_DEGAMMA=2`,
+  `HALO3_GLES_ALBEDO_TRIM_VARYINGS=1`):** Textures upload as hardware sRGB (`GL_SRGB8_ALPHA8` / `GL_COMPRESSED_SRGB8_ETC2`),
+  removing the software PWL degamma polynomial from material shaders (`=1`) and from post-processing and HUD shaders
+  (`=2`, while preserving shaders that read the PWL-encoded bloom source). In Arm's offline compiler, bloom blur and
+  downsample passes drop 4x–10x in cycles and halve register pressure. Backward liveness from `oC0`/`oDepth`/`discard`
+  on no-normal albedo shaders disconnects dead tangent-frame interpolants from the paired vertex shaders. Together:
+  40.1 → **36.2 ms** (Covenant) and 40.0 → **36.0 ms** (jungle).
+
+**Part 2 — Clearing the Cortex-A53 recording-thread wall (36.2 → 33.2 ms / 30.0 fps):**
+
+Once the GPU dropped below 30 ms, `HALO3_VK_CPU_PROFILE=1` and `HALO3_GLES_PROFILE=4` showed zero fence waits and
+35–36 ms of pure recording-thread CPU (~400–536 draws/frame).
+
+- **Live GLSL constant-row & texture pruning (`HALO3_GLSL_ROWS=2`):** The frontend's live UBO row scanner only handled
+  SPIR-V packs before; adding GLSL pack v5 scanning, a Pass-2 minimal-row/fetch fast path matching the simplified
+  lighting shader, and a Pass-1 dead normal-map/constant pruning path sharing the albedo backward-liveness analyzer cut
+  per-frame constant uploads and texture-set work substantially.
+- **Program binary introspection, stream-shared VBOs, fast binds & present (`HALO3_GLES_FAST_BINDS=1`,
+  `HALO3_GLES_FAST_PRESENT=2`, `HALO3_GLES_SKIP_DEPTH_COPY=1`):** Querying `glGetActiveUniform`, `glGetActiveAttrib`,
+  and `glGetActiveUniformBlockiv` works on cached Mali program binaries and drops unused texture units and attributes by
+  ~35–50%. Sharing vertex buffer bindings across attributes from the same stream cuts `glBindVertexBuffer` calls,
+  skipping the `XeVertexFetch` ring copy saves per-draw ring traffic under vertex specialization, unread depth copies
+  are skipped, and presentation renders directly via a textured fullscreen pass with a cached gamma-ramp texture instead
+  of `glBlitFramebuffer`.
+- **Zero-extra-FBO bloom handoffs & texture renaming (`HALO3_GLES_BLOOM_HANDOFF=4`, `HALO3_GLES_RENAME=1`):** Handing
+  off all 12 bloom resolves (`BLOOM_HANDOFF=2`) split the three multi-draw blur passes into 8 separate FBOs (14 → 20
+  passes/frame), uncovering a Mali driver wall: `glBindFramebuffer` at pass 13 blocked for 3–7 ms every frame even when
+  all targets were renamed to fresh textures. Handing off only the **7 pass-ending resolves** (`BLOOM_HANDOFF=4`: the
+  full-res bloom source, the 3 downsample passes, and the 3 final vertical-blur resolves) keeps the pass count at 14,
+  achieves 7 zero-copy handoffs / 0 restores per frame, and pairs with `HALO3_GLES_RENAME=1` on the remaining scene
+  resolves and `-O3` on the GPU backend to drop the worst Covenant lows by another ~2 ms.
+
+**Spending headroom on resolution:** With ~17–19% GPU headroom at 480x270, **512x288** (+14% pixels, crisp on the
+720x720 and 640x480 screens) runs at **30.0 fps** in Sierra 117 (33.9 ms worst p50, 89% GPU, 256 MB free RAM) and
+**29.95 fps** in The Covenant (93% GPU, 101 MB free RAM). 544x306 (+28% pixels) stays at 29.95 fps in the jungle but
+hits the GPU ceiling in The Covenant (28.6 fps, 96% GPU).
+
+**Next.** Playtesting on the RG CubeXX with real controls, audio, menus and more campaign levels, then folding the
+adopted switches into presets and packaging a PortMaster zip.
+
+---
+
 ## 2026-12-06 (evening): 21 fps in the jungle, 18.6 in The Covenant, and the water is back
 
 | Sierra 117 jungle, 47.4 ms (21.1 fps) | The Covenant, 53.9 ms (18.6 fps) |

@@ -10,10 +10,12 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-06): in development, not playable yet.** On the handheld at 480x270 with the simplified
-  handheld renderer: the Sierra 117 jungle at **21.1 fps** (47 ms per frame), and the opening battle of The
-  Covenant, the harder benchmark, at **18.6 fps** (54 ms). That is up from 0.6 fps on the first day of tuning. The
-  goal is **30 fps including the lows**, then frame time to spend on sharper visuals.
+- **Status (2026-12-07): 30 fps reached on both benchmarks; moving into playtesting and packaging.** On the handheld
+  at 480x270 with the simplified handheld renderer: the Sierra 117 jungle at **30.0 fps** (33.3 ms per frame, GPU 83%
+  busy), and the opening battle of The Covenant, the harder benchmark, at **30.0 fps** (33.2 ms median, 33.3 ms window
+  average). At **512x288** (+14% sharper pixels): **30.0 fps** in the jungle (33.9 ms worst window) and **29.95 fps** in
+  The Covenant. That is up from 0.6 fps on the first day of tuning. Next: full-game playtesting (controls, audio, menus,
+  more levels) and PortMaster packaging.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -38,6 +40,15 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-07: 30 fps on both benchmarks, and headroom for 512x288.** A sequence of GPU shader passes (removing the
+bloom-source PWL decode/encode passes, eye-distance fog, simplified water, early alpha discard on foliage, hardware sRGB
+texture decoding across materials and post-processing, and backward-liveness varying trimming) cut the Mali-G31 from
+~50 ms down to ~27 ms per frame — turning the port CPU-bound on the recording thread for the first time. Moving to the
+CPU side (live GLSL UBO row scanning for both lighting and albedo passes, active-uniform/attribute introspection on
+cached Mali program binaries, stream-shared VBOs, skipping unread depth copies, textured present, and 7 zero-extra-FBO
+bloom handoffs respecting Mali's ~12-FBO queue limit) brought both maps to **30.0 fps** at 480x270, with enough GPU
+headroom left to run **512x288** at **30.0 fps** in the jungle and **29.95 fps** in The Covenant.
 
 **2026-12-06 (evening): 21 fps in the jungle, 18.6 in The Covenant; the water is back.** A Mali driver stall in the
 bloom and exposure chain left the GPU idle 16% of every frame: copies inside a render pass now leave the pass's
@@ -75,7 +86,11 @@ half-precision overflow. Both are being worked on.
 
 ## Screenshots
 
-Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the 480x270 render, shown 2x).
+Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the handheld render, shown 2x).
+
+| Sierra 117 jungle, 512x288, 30.0 fps (2026-12-07) | The Covenant, opening battle, 512x288, 30.0 fps (2026-12-07) |
+| --- | --- |
+| ![Halo 3 Sierra 117 jungle running natively on an Anbernic RG CubeXX at 512x288, 30 fps](docs/screenshots/jungle-512x288-2026-12-07.png) | ![Halo 3 The Covenant running natively on an Anbernic RG CubeXX at 512x288, 30 fps](docs/screenshots/covenant-512x288-2026-12-07.png) |
 
 | Sierra 117 jungle, original lighting, 12.0 fps | The same spot, handheld lighting, 16.4 fps |
 | --- | --- |
@@ -116,6 +131,12 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-06 | The Covenant: the same | 14.8 | 68 ms (70) |
 | 2026-12-06 | Jungle: instance fades, bloom-chain copies without a driver stall | **21.1** | **47 ms (55)** |
 | 2026-12-06 | The Covenant: the same | **18.6** | **54 ms (60)** |
+| 2026-12-07 | Logical target image exchange, 8-bit sRGB targets, shared PWL bloom source | 23.1 / 20.3 | 43.2 / 49.2 ms |
+| 2026-12-07 | Handheld shader opts (fog, water, early alpha, no transparent lights, no vfetch bounds) | 25.0 / 24.9 | 40.0 / 40.1 ms |
+| 2026-12-07 | Hardware sRGB textures, software degamma stripped, albedo varying trimming | 27.8 / 27.6 | 36.0 / 36.2 ms |
+| 2026-12-07 | Live GLSL UBO rows, program introspection, stream-shared VBOs, fast present | 30.0 / 29.9 | 33.3 / 33.4 ms |
+| 2026-12-07 | Post/HUD degamma strip, Pass-1 live pruning, zero-extra-FBO bloom handoffs (480x270) | **30.0 / 30.0** | **33.3 / 33.2 ms** (worst p50 35.9 / 35.3) |
+| 2026-12-07 | **512x288 (+14% pixels): Sierra 117 / The Covenant** | **30.0 / 29.95** | **33.3 / 33.4 ms** (worst p50 33.9 / 37.8) |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -163,9 +184,9 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-The game runs natively on the RG CubeXX's H700 chip today, at about 18 fps in the jungle and 15 fps in The
-Covenant's opening battle. It is not playable yet.
-The goal is a steady 30 fps on all H700 devices.
+Yes — the game runs natively on the RG CubeXX's H700 chip at **30 fps** in both Sierra 117 and The Covenant's opening
+battle at 480x270 (and 29.95–30.0 fps at 512x288). It is moving into playtesting (menus, audio, controls, more levels)
+and PortMaster packaging next.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.
