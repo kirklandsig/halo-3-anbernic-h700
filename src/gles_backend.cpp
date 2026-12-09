@@ -683,6 +683,7 @@ struct s_compile_options {
     bool no_vfetch_bounds;     // XE_NO_VFETCH_BOUNDS: skip per-word bounds checks on bound xe_attr_* fetches
     uint32_t vspec_bound_mask; // ... elements in vspec with a bound stream (stride != 0)
     bool handheld_water;       // XE_HANDHELD_WATER: simplified water VS (v785) + FS (water_templates)
+    bool handheld_particle;    // XE_HANDHELD_PARTICLE: simplified CPU-driven billboard particle VS (v182)
     bool early_alpha;          // XE_EARLY_ALPHA: foliage albedo (f810) tests alpha and discards before base/detail
     bool no_trans_lights;      // XE_NO_TRANS_LIGHTS: zero xe_i[N] dynamic light loop counts in blended materials
     bool no_shader_degamma;    // XE_NO_SHADER_DEGAMMA: textures linearized on upload/HW sRGB; PWL degamma -> identity
@@ -1088,7 +1089,7 @@ struct s_gles {
     uint64_t buffer_bytes;         // live buffers (atomic)
     uint32_t memory_report;        // frames between memory reports (HALO3_FRAME_STATS), 0: none
     uint32_t texture_max;          // HALO3_GLES_TEXTURE_MAX: textures' stored size at most (levels above dropped), 0: all
-    bool texture_max_auto;         // HALO3_GLES_TEXTURE_MAX=auto: texture_cap() from the memory available
+    uint8_t texture_max_auto;      // HALO3_GLES_TEXTURE_MAX: 1=auto (512/256/128), 2=auto256 (256/128 for 1 GB handhelds)
     uint32_t texture_cap_now, texture_cap_checks; // ... its last answer, and the textures since it looked
     bool bc1_565;                  // opaque BC1 as RGB565 (HALO3_GLES_BC1_565=0: RGBA8)
     bool etc2;                     // BC1 (opaque) / BC2 / BC3 / BC4 / BC5 transcoded to ETC2 / EAC (HALO3_GLES_ETC2=0: decoded)
@@ -1191,6 +1192,7 @@ struct s_gles {
     bool handheld_bump;                // HALO3_GLES_HANDHELD_BUMP=1: G-buffer normal (tf11) L1 SH + bump relief in handheld_main
     bool no_vfetch_bounds;             // HALO3_GLES_NO_VFETCH_BOUNDS=1: drop bounds checks on bound xe_attr_*
     bool handheld_water;               // HALO3_GLES_HANDHELD_WATER=1: simplified water VS + FS
+    bool handheld_particle;            // HALO3_GLES_HANDHELD_PARTICLE=1 (or HALO3_PARTICLES=2): CPU-driven particle billboard VS
     bool early_alpha;                  // HALO3_GLES_EARLY_ALPHA=1: foliage albedo early discard before tf0/tf1
     bool no_trans_lights;              // HALO3_GLES_NO_TRANS_LIGHTS=1: drop dynamic light loops in blended materials
     uint32_t no_shader_degamma;        // HALO3_GLES_NO_SHADER_DEGAMMA: 1 materials/handheld/water/early_alpha, 2 + post/HUD (except PWL readers)
@@ -2171,9 +2173,14 @@ uint32_t texture_cap(s_gles *g)
 {
     if (!g->texture_max_auto)
         return g->texture_max;
-    if (g->texture_cap_checks++ % 32 == 0) {
+    const uint32_t stride = g->texture_max_auto == 2 ? 16u : 32u;
+    if (g->texture_cap_checks++ % stride == 0) {
         const uint32_t available = memory_available_mb();
-        const uint32_t cap = available == 0 ? 256u : available > 450 ? 512u : available > 250 ? 256u : 128u;
+        uint32_t cap;
+        if (g->texture_max_auto == 2)
+            cap = available == 0 ? 256u : available > 160 ? 256u : 128u;
+        else
+            cap = available == 0 ? 256u : available > 450 ? 512u : available > 250 ? 256u : 128u;
         if (cap != g->texture_cap_now)
             log_text("textures: at most %u texels a side from now (%u MB available)\n", cap, available);
         g->texture_cap_now = cap;
@@ -2725,7 +2732,7 @@ GLuint compile_text(GLenum type, const char *text)
 // stacked) at the surface's lightmap coordinate (lightmap_coordinates: each family keeps it elsewhere); the probe-lit
 // materials' SH DC terms (sh_ambient); else a neutral ambient. No normal maps, specular or environment maps: the
 // simplified look the user chose for 30 fps.
-const uint32_t k_handheld_revision = 8; // bump with every change to handheld_main's text (it is in the program keys)
+const uint32_t k_handheld_revision = 10; // bump with every change to handheld_main's text (it is in the program keys)
 // HALO3_GLES_SINGLE_PASS's merged programs: the albedo shader's texture units and block bindings follow the lighting
 // shader's at this offset; the revision re-keys them whenever albedo_text or the merged main change
 const uint32_t k_albedo_offset = 8, k_merge_revision = 1;
@@ -2948,13 +2955,18 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
         !declared_name(body, " xe_tf10_2d_s", albedo, sizeof(albedo)))
         return false;
     const bool use_bump = bump && !merged && declared_name(body, " xe_tf11_2d_s", normal_buf, sizeof(normal_buf));
-    char read_nrm[256] = "";
+    const bool has_tile_offset = strstr(body, "xe_c_ps[108]") != 0;
+    const char *const gb_xy = !has_tile_offset ? "ivec2(gl_FragCoord.xy)"
+                              : strstr(body, "xe_pixel_scale") != 0
+                                    ? "ivec2(floor(gl_FragCoord.xy) + xe_c_ps[108].xy / xe_pixel_scale.xy)"
+                                    : "ivec2(floor(gl_FragCoord.xy) + xe_c_ps[108].xy)";
+    char read_nrm[320] = "";
     if (use_bump)
         snprintf(read_nrm, sizeof(read_nrm),
-                 "\tvec3 nrm = texelFetch(%s, ivec2(gl_FragCoord.xy), 0).xyz * 2.0 - 1.0;\n"
+                 "\tvec3 nrm = texelFetch(%s, %s, 0).xyz * 2.0 - 1.0;\n"
                  "\tfloat nlen = dot(nrm, nrm);\n"
                  "\tvec3 N = nlen > 1e-4 ? nrm * inversesqrt(nlen) : vec3(0.0, 0.0, 1.0);\n",
-                 normal_buf);
+                 normal_buf, gb_xy);
     // a sample's fetch-derived gamma decode, as the translated code does it (when the module has the decoder)
     const bool pwl = !no_degamma && strstr(body, "vec4 xe_pwl_gamma_to_linear(") != 0;
     auto degamma = [pwl, opt](char *to, size_t to_size, const char *v, uint32_t fetch) {
@@ -3003,11 +3015,13 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
             snprintf(light, sizeof(light),
                      "\tvec3 lmc = %s;\n%s%s%s"
                      "\tfloat bk = 0.28 + 0.26 * clamp(N.z, -0.5, 1.0) + 0.60 * max(dot(N, vec3(0.55, 0.35, 0.76)), 0.0);\n"
-                     "\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y) * bk;\n",
+                     "\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y) * bk;\n"
+                     "\tfloat spec_k = 0.0;\n",
                      coordinates, sample, gamma_lm, read_nrm, lightmap);
         else
             snprintf(light, sizeof(light),
-                     "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n",
+                     "\tvec3 lmc = %s;\n%s%s\tvec3 light = lm.xyz * uintBitsToFloat(xe_fetch_derived[%u].y);\n"
+                     "\tfloat spec_k = 0.0;\n",
                      coordinates, sample, gamma_lm, lightmap);
     } else if (sh_ambient(body, main_at, probe, sizeof(probe), sh_mask, sh_idx)) {
         if (use_bump)
@@ -3015,27 +3029,40 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
                      "%s\tvec4 shN = vec4(1.0, -N.y, N.z, -N.x);\n"
                      "\tvec3 sh_dc = max(vec3(xe_l%u.x, xe_l%u.x, xe_l%u.x), vec3(0.0));\n"
                      "\tvec3 sh_l1 = max(vec3(dot(xe_l%u, shN), dot(xe_l%u, shN), dot(xe_l%u, shN)), sh_dc * 0.25);\n"
-                     "\tvec3 light = sh_l1 * XE_HANDHELD_SH_SCALE;\n",
-                     read_nrm, sh_idx[0], sh_idx[1], sh_idx[2], sh_idx[0], sh_idx[1], sh_idx[2]);
+                     "\tvec3 light = sh_l1 * XE_HANDHELD_SH_SCALE;\n"
+                     "\tvec3 sh_v = 0.25 * xe_l%u.yzw + 0.60 * xe_l%u.yzw + 0.15 * xe_l%u.yzw;\n"
+                     "\tvec3 Ld = vec3(-sh_v.z, -sh_v.x, sh_v.y);\n"
+                     "\tfloat llen = dot(Ld, Ld);\n"
+                     "\tvec3 Ldir = llen > 1e-5 ? Ld * inversesqrt(llen) : vec3(0.55, 0.35, 0.76);\n"
+                     "\tvec3 Vdir = -xe_c_vs[4].xyz;\n"
+                     "\tvec3 H = normalize(Ldir + Vdir);\n"
+                     "\tfloat ndh = max(dot(N, H), 0.0); float s2 = ndh * ndh; float s4 = s2 * s2; float s8 = s4 * s4;\n"
+                     "\tfloat rim = max(1.0 - abs(dot(N, Vdir)), 0.0);\n"
+                     "\tfloat hemi = 0.30 + 0.70 * clamp(N.z * 0.5 + 0.5, 0.0, 1.0);\n"
+                     "\tfloat spec_k = (s8 * s8 * s8) * 0.80 + (rim * rim * rim) * 0.16 + hemi * (0.08 + 0.18 * rim * rim);\n",
+                     read_nrm, sh_idx[0], sh_idx[1], sh_idx[2], sh_idx[0], sh_idx[1], sh_idx[2],
+                     sh_idx[0], sh_idx[1], sh_idx[2]);
         else
-            snprintf(light, sizeof(light), "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n", probe);
+            snprintf(light, sizeof(light),
+                     "\tvec3 light = max(%s, vec3(0.0)) * XE_HANDHELD_SH_SCALE;\n\tfloat spec_k = 0.0;\n", probe);
     } else {
         if (use_bump)
             snprintf(light, sizeof(light),
                      "%s\tfloat bk = 0.55 + 0.45 * clamp(N.z, -0.5, 1.0) + 0.45 * max(dot(N, vec3(0.55, 0.35, 0.76)), 0.0);\n"
-                     "\tvec3 light = vec3(XE_HANDHELD_AMBIENT) * bk;\n",
+                     "\tvec3 light = vec3(XE_HANDHELD_AMBIENT) * bk;\n"
+                     "\tfloat spec_k = 0.0;\n",
                      read_nrm);
         else
-            snprintf(light, sizeof(light), "%s", "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n");
+            snprintf(light, sizeof(light), "%s", "\tvec3 light = vec3(XE_HANDHELD_AMBIENT);\n\tfloat spec_k = 0.0;\n");
     }
     // the albedo: the G-buffer's at the pixel; merged (HALO3_GLES_SINGLE_PASS), the albedo shader's colour output as
     // that unorm target would have kept it
-    char read[160];
+    char read[220];
     if (merged)
         snprintf(read, sizeof(read), "%s", "\txe_albedo_main();\n\tvec4 albedo = clamp(xe_color_0_a, 0.0, 1.0);\n");
     else
-        snprintf(read, sizeof(read), "\tvec4 albedo = texelFetch(%s, ivec2(gl_FragCoord.xy), 0);\n", albedo);
-    const char *const vs_ubo = fog_fs && strstr(body, "uniform XeFloatVS") == 0
+        snprintf(read, sizeof(read), "\tvec4 albedo = texelFetch(%s, %s, 0);\n", albedo, gb_xy);
+    const char *const vs_ubo = (fog_fs || use_bump) && strstr(body, "uniform XeFloatVS") == 0
                                    ? "\nlayout(std140, binding = 1) uniform XeFloatVS { highp vec4 xe_c_vs[256]; };\n"
                                    : "";
     const char *const fog = fog_fs ? k_handheld_fs_fog : "\tlit = lit * xe_l16.xyz + xe_l17.xyz;\n";
@@ -3046,7 +3073,7 @@ bool handheld_main(const char *body, uint32_t lightmap, char *out, size_t size, 
         "#endif\n"
         "%s%s%s"
         "\talbedo *= uintBitsToFloat(xe_fetch_derived[10].y);\n%s"
-        "\tvec3 lit = albedo.xyz * light;\n"
+        "\tvec3 lit = (albedo.xyz + vec3(albedo.w * spec_k)) * light;\n"
         "%s"
         "\tvec4 c0 = vec4(lit, xe_c_ps[0].w), c1 = vec4(lit / xe_c_ps[0].y, xe_c_ps[0].z);\n"
         "\tif ((xe_b[1].x & 0x00004000u) != 0u) c0.xyz = sqrt(abs(c0.xyz));\n"
@@ -3088,7 +3115,7 @@ bool is_water_fs(const s_shader *fragment)
 // Position0 (element 3: 3 texelFetches), transforms by WVP (c_vs[0..3]), and passes normalized view dir in xe_l0.
 bool handheld_water_vs_main(const char *body, char *out, size_t size)
 {
-    if (strstr(body, "xe_vertex_buffer_3") == 0 || strstr(body, "xe_l0") == 0)
+    if (strstr(body, "xe_vertex_buffer_3") == 0 || strstr(body, "xe_l0") == 0 || strstr(body, "xe_l1") == 0)
         return false;
     const int n = snprintf(out, size,
         "\nvoid main() {\n"
@@ -3127,22 +3154,90 @@ bool handheld_water_vs_main(const char *body, char *out, size_t size)
         "\txe_clip1 = vec2(dot(xe_position, xe_clip_planes[4]), dot(xe_position, xe_clip_planes[5]));\n"
         "#endif\n"
         "\tvec3 vd = xe_c_vs[7].xyz - wp.xyz;\n"
-        "\txe_l0 = vec4(vd * inversesqrt(max(dot(vd, vd), 1e-8)), 0.0);\n"
+        "\tfloat dist = sqrt(max(dot(vd, vd), 1e-8));\n"
+        "\txe_l0 = vec4(vd / dist, dist);\n"
+        "\txe_l1 = vec4(wp.xyz, 1.0);\n"
         "\tprecise vec4 xe_gl_position = vec4(xe_position.x, -xe_position.y, (xe_position.z * 2.0) - xe_position.w, xe_position.w);\n"
         "\tgl_Position = xe_gl_position;\n"
         "}\n");
     return n > 0 && (size_t)n < size;
 }
 
-// Simplified water fragment shader: Fresnel sky cubemap reflection + deep teal-blue water tint + Halo 3 eye-distance fog.
+// Upgraded handheld water fragment shader: animated dual-layer wave normals (Halo 3's tf2 3D/stacked wave map +
+// world-space cross-swell), refracted underwater scene (tf10) tinted with per-map underwater_color (c_ps[221]),
+// perturbed Fresnel sky cubemap reflection, sparkling sun wave glints, and Halo 3 eye-distance fog.
 bool handheld_water_fs_main(const s_shader *shader, const char *body, char *out, size_t size, bool no_degamma = false)
 {
     const uint32_t cube_fetch = water_cube_fetch(shader);
-    char prefix[32], cube_name[64];
+    char prefix[32], cube_name[64], scene_name[64] = "", wave_3d[64] = "", wave_st[64] = "";
     snprintf(prefix, sizeof(prefix), " xe_tf%u_cube_s", cube_fetch);
-    if (cube_fetch == ~0u || !declared_name(body, prefix, cube_name, sizeof(cube_name)))
+    if (cube_fetch == ~0u || !declared_name(body, prefix, cube_name, sizeof(cube_name)) || strstr(body, "xe_l1") == 0)
         return false;
+    const bool has_scene = declared_name(body, " xe_tf10_2d_s", scene_name, sizeof(scene_name));
+    declared_name(body, " xe_tf2_3d_s", wave_3d, sizeof(wave_3d));
+    declared_name(body, " xe_tf2_stacked_s", wave_st, sizeof(wave_st));
+    char wave_code[2048] = "";
+    const char *swell_expr =
+        "\thighp float ph = xe_c_ps[11].x * 6.2831853;\n"
+        "\thighp vec2 wp = xe_l1.xy;\n"
+        "\tvec2 wsum = vec2(cos(wp.x * 1.15 + wp.y * 0.45 + ph) + 0.55 * sin(wp.x * 2.7 - wp.y * 1.9 - ph * 1.3),\n"
+        "\t                 sin(wp.y * 1.30 - wp.x * 0.50 - ph * 0.9) + 0.55 * cos(wp.y * 2.5 + wp.x * 2.1 + ph * 1.1)) * 0.085;\n";
+    if (wave_3d[0] != 0 || wave_st[0] != 0) {
+        char dim[24];
+        fetch_dimension(2u, dim, sizeof(dim));
+        char b3d[384] = "", bst[512] = "";
+        if (wave_3d[0] != 0)
+            snprintf(b3d, sizeof(b3d),
+                     "#ifndef XE_TF2_STACKED\n"
+                     "\tif (is3d) wn = ((texture(%s, vec3(wuv1, xe_c_ps[11].x)).xy + "
+                     "texture(%s, vec3(wuv2, fract(xe_c_ps[11].x + 0.5))).xy) - vec2(1.0));\n"
+                     "#endif\n",
+                     wave_3d, wave_3d);
+        if (wave_st[0] != 0)
+            snprintf(bst, sizeof(bst),
+                     "#ifndef XE_TF2_3D\n"
+                     "\tif (!is3d) {\n"
+                     "\t\tfloat lyr = float(textureSize(%s, 0).z);\n"
+                     "\t\twn = ((texture(%s, vec3(wuv1, floor(xe_c_ps[11].x * lyr))).xy + "
+                     "texture(%s, vec3(wuv2, floor(fract(xe_c_ps[11].x + 0.5) * lyr))).xy) - vec2(1.0));\n"
+                     "\t}\n"
+                     "#endif\n",
+                     wave_st, wave_st, wave_st);
+        snprintf(wave_code, sizeof(wave_code),
+                 "%s\thighp vec2 wuv1 = wp * 0.16 + xe_c_ps[13].zw;\n"
+                 "\thighp vec2 wuv2 = wp * 0.34 - xe_c_ps[13].zw * 1.35 + vec2(0.37, 0.71);\n"
+                 "\tvec2 wn = vec2(0.0);\n"
+                 "\tbool is3d = (((%s >> 9u) & 3u) == 2u);\n"
+                 "#ifdef XE_TF2_3D\n\tis3d = true;\n#elif defined(XE_TF2_STACKED)\n\tis3d = false;\n#endif\n"
+                 "%s%s"
+                 "\twsum += clamp(mix(wn, vec2(0.0), isnan(wn)), vec2(-1.0), vec2(1.0)) * 0.28;\n",
+                 swell_expr, dim, b3d, bst);
+    } else {
+        snprintf(wave_code, sizeof(wave_code), "%s", swell_expr);
+    }
     const bool pwl = !no_degamma && strstr(body, "vec4 xe_pwl_gamma_to_linear(") != 0;
+    char body_code[1280] = "";
+    if (has_scene) {
+        const char *under_pwl = pwl
+            ? "\tif (xe_fetch_derived[10].x != 0u) under_s = mix(under_s, xe_pwl_gamma_to_linear(under_s), "
+              "notEqual(uvec4(xe_fetch_derived[10].x) & uvec4(1u, 2u, 4u, 8u), uvec4(0u)));\n"
+            : "";
+        snprintf(body_code, sizeof(body_code),
+                 "\tvec3 wcol = xe_c_ps[221].xyz;\n"
+                 "\twcol = dot(wcol, wcol) > 1e-4 ? clamp(wcol, vec3(0.015, 0.045, 0.055), vec3(0.28, 0.48, 0.54)) : vec3(0.025, 0.095, 0.115);\n"
+                 "\tvec2 scr_uv = clamp((gl_FragCoord.xy + N.xy * 6.0) / vec2(textureSize(%s, 0)), vec2(0.002), vec2(0.998));\n"
+                 "\tvec4 under_s = texture(%s, scr_uv);\n"
+                 "%s"
+                 "\tvec3 under = under_s.xyz * uintBitsToFloat(xe_fetch_derived[10].y);\n"
+                 "\tunder = clamp(mix(under, vec3(0.0), isnan(under)), vec3(0.0), vec3(8.0));\n"
+                 "\tfloat clarity = clamp(ndv * 0.78, 0.14, 0.68);\n"
+                 "\tvec3 water_body = mix(wcol, under * (vec3(0.46, 0.70, 0.74) + wcol * 1.45), clarity);\n",
+                 scene_name, scene_name, under_pwl);
+    } else {
+        snprintf(body_code, sizeof(body_code),
+                 "\tvec3 wcol = xe_c_ps[221].xyz;\n"
+                 "\tvec3 water_body = dot(wcol, wcol) > 1e-4 ? clamp(wcol, vec3(0.015, 0.045, 0.055), vec3(0.28, 0.48, 0.54)) : vec3(0.025, 0.095, 0.115);\n");
+    }
     char gamma_cube[240] = "";
     if (pwl)
         snprintf(gamma_cube, sizeof(gamma_cube),
@@ -3158,14 +3253,27 @@ bool handheld_water_fs_main(const s_shader *shader, const char *body, char *out,
         "\tif (any(lessThan(xe_clip0, vec4(0.0))) || any(lessThan(xe_clip1, vec2(0.0)))) discard;\n"
         "#endif\n"
         "\tvec3 V = normalize(xe_l0.xyz);\n"
-        "\tvec3 R = vec3(-V.x, -V.y, abs(V.z));\n"
+        "%s"
+        "\tfloat wfade = clamp(1.0 - xe_l0.w * 0.008, 0.22, 1.0);\n"
+        "\tvec3 N = normalize(vec3(wsum * wfade, 1.0));\n"
+        "\tvec3 R = reflect(-V, N);\n"
+        "\tR.z = max(abs(R.z), 0.04);\n"
         "\tvec4 refl = texture(%s, R);\n"
         "%s"
         "\trefl *= uintBitsToFloat(xe_fetch_derived[%u].y);\n"
-        "\tfloat ndv = clamp(abs(V.z), 0.0, 1.0);\n"
+        "\tvec3 refl_rgb = clamp(mix(refl.xyz, vec3(0.0), isnan(refl.xyz)), vec3(0.0), vec3(12.0));\n"
+        "\tfloat ndv = clamp(abs(dot(N, V)), 0.0, 1.0);\n"
         "\tfloat f = 1.0 - ndv;\n"
-        "\tfloat fres = clamp(0.10 + 0.55 * f * f * f, 0.0, 0.75);\n"
-        "\tvec3 lit = mix(vec3(0.025, 0.085, 0.095), clamp(mix(refl.xyz, vec3(0.0), isnan(refl.xyz)), vec3(0.0), vec3(16.0)), fres);\n"
+        "\tfloat f2 = f * f;\n"
+        "\tfloat fres = clamp(0.10 + 0.80 * f2 * f2, 0.10, 0.90);\n"
+        "%s"
+        "\tfloat sky_lum = clamp(dot(refl_rgb, vec3(0.30, 0.59, 0.11)), 0.12, 2.2);\n"
+        "\tfloat sss = f2 * max(dot(N.xy, vec2(0.70, 0.55)), 0.0) * wfade * min(sky_lum, 1.2);\n"
+        "\tvec3 H = normalize(V + vec3(0.45, 0.35, 0.82));\n"
+        "\tfloat s = max(dot(N, H), 0.0); float s2 = s * s; float s4 = s2 * s2; float s8 = s4 * s4; float s16 = s8 * s8;\n"
+        "\tfloat sparkle = (s16 * s8 * 1.85 + s8 * s2 * 0.18) * wfade * sky_lum;\n"
+        "\tvec3 glint_col = mix(vec3(1.10, 1.02, 0.88), refl_rgb + vec3(0.30), 0.30);\n"
+        "\tvec3 lit = mix(water_body, refl_rgb, fres) + vec3(0.06, 0.24, 0.26) * sss + glint_col * sparkle;\n"
         "%s"
         "\tlit = max(lit, vec3(0.0));\n"
         "\tvec4 c0 = vec4(lit, xe_c_ps[0].w), c1 = vec4(lit / xe_c_ps[0].y, xe_c_ps[0].z);\n"
@@ -3174,7 +3282,86 @@ bool handheld_water_fs_main(const s_shader *shader, const char *body, char *out,
         "\txe_color_0 = c0 * xe_color_exp_bias.x;\n"
         "\txe_color_1 = c1 * xe_color_exp_bias.y;\n"
         "}\n",
-        vs_ubo, cube_name, gamma_cube, cube_fetch, k_handheld_fs_fog);
+        vs_ubo, wave_code, cube_name, gamma_cube, cube_fetch, body_code, k_handheld_fs_fog);
+    return n > 0 && (size_t)n < size;
+}
+
+bool is_particle_vs(const s_shader *vertex)
+{
+    if (vertex == 0 || (vertex->record.flags & k_shader_pack_glsl_vertex_id) == 0)
+        return false;
+    // Billboard particle VS (v182): outputs xe_l0,1,2,16,17 (0x30007) and binds vertex buffers 0..7 (no 8/9 model stream)
+    return vertex->record.outputs == 0x30007u && vertex->record.unit_count == 8 &&
+           has_unit(vertex, 0, k_shader_pack_glsl_unit_vertex_buffer) &&
+           has_unit(vertex, 6, k_shader_pack_glsl_unit_vertex_buffer) &&
+           !has_unit(vertex, 8, k_shader_pack_glsl_unit_vertex_buffer);
+}
+
+// Halo CE-style CPU-driven particle billboard vertex shader (replaces the 4,727-line v182 switch(xe_pc) shader).
+// CPU simulation writes native little-endian 80-byte particle records into g_particle_gpu_vertex_buffer (zero compute
+// shaders, zero big-endian byte-swapping):
+//   words 0..3   (0x00, float4):   (px, py, pz, half_size)  -- half_size <= 0 clips dead particles
+//   words 4..5   (0x10, half4):    (age, 0, 0, aspect)
+//   words 10..11 (0x28, ushort4n): (u0, v0, u1, v1)         -- animated sprite sheet UV rect
+//   words 12..13 (0x30, half4):    (cos_rot, sin_rot, hdr_intensity, alpha_black_point)
+//   word  17     (0x44, unorm4x8): (r, g, b, a)
+bool handheld_particle_vs_main(const char *body, char *out, size_t size)
+{
+    if (strstr(body, "xe_vertex_buffer_0") == 0 || strstr(body, "xe_c_vs[78]") == 0 ||
+        strstr(body, "xe_l16") == 0)
+        return false;
+    const int n = snprintf(out, size,
+        "\nvoid main() {\n"
+        "\tint vtx = gl_VertexID + int(xe_vertex.x);\n"
+        "\tint pidx = vtx >> 2;\n"
+        "\tint c = vtx & 3;\n"
+        "\tuvec4 e0 = XE_VE_ELEMENT(0); uvec4 s0 = xe_stream[e0.x & 15u]; uint sw0 = XE_VE_STREAM_W(0, s0.w);\n"
+        "\tint base = int((s0.x >> 2u) + (uint(pidx * int(sw0 & 0xFFFFu)) >> 2u));\n"
+        "\tvec4 pos_sz = uintBitsToFloat(uvec4(\n"
+        "\t\ttexelFetch(xe_vertex_buffer_0, base + 0).x, texelFetch(xe_vertex_buffer_0, base + 1).x,\n"
+        "\t\ttexelFetch(xe_vertex_buffer_0, base + 2).x, texelFetch(xe_vertex_buffer_0, base + 3).x));\n"
+        "\tif (!(pos_sz.w > 0.0)) {\n"
+        "\t\tgl_Position = vec4(2.0, 2.0, 2.0, 1.0);\n"
+        "\t\txe_l0 = vec4(0.0); xe_l1 = vec4(0.0); xe_l2 = vec4(0.0); xe_l16 = vec4(0.0); xe_l17 = vec4(0.0);\n"
+        "\t\treturn;\n"
+        "\t}\n"
+        "\tvec4 vel_asp = vec4(unpackHalf2x16(texelFetch(xe_vertex_buffer_0, base + 4).x),\n"
+        "\t                    unpackHalf2x16(texelFetch(xe_vertex_buffer_0, base + 5).x));\n"
+        "\tvec4 uv_rect = vec4(unpackUnorm2x16(texelFetch(xe_vertex_buffer_0, base + 10).x),\n"
+        "\t                    unpackUnorm2x16(texelFetch(xe_vertex_buffer_0, base + 11).x));\n"
+        "\tvec4 rot_hdr = vec4(unpackHalf2x16(texelFetch(xe_vertex_buffer_0, base + 12).x),\n"
+        "\t                    unpackHalf2x16(texelFetch(xe_vertex_buffer_0, base + 13).x));\n"
+        "\tvec4 col_a = unpackUnorm4x8(texelFetch(xe_vertex_buffer_0, base + 17).x);\n"
+        "\tvec3 wp = pos_sz.x * xe_c_vs[33].xyz + pos_sz.y * xe_c_vs[34].xyz + pos_sz.z * xe_c_vs[35].xyz + xe_c_vs[36].xyz;\n"
+        "\tfloat sx = (c == 1 || c == 2) ? 1.0 : -1.0;\n"
+        "\tfloat sy = (c >= 2) ? 1.0 : -1.0;\n"
+        "\tfloat asp = clamp(abs(vel_asp.w), 0.1, 10.0);\n"
+        "\tfloat lx = sx * pos_sz.w;\n"
+        "\tfloat ly = sy * pos_sz.w * asp;\n"
+        "\tvec2 rcs = clamp(rot_hdr.xy, vec2(-1.0), vec2(1.0));\n"
+        "\tfloat rx = lx * rcs.x - ly * rcs.y;\n"
+        "\tfloat ry = lx * rcs.y + ly * rcs.x;\n"
+        "\tvec3 right = -xe_c_vs[5].xyz;\n"
+        "\tvec3 up = xe_c_vs[6].xyz;\n"
+        "\tvec4 p4 = vec4(wp + right * rx + up * ry, 1.0);\n"
+        "\tvec4 oPos = vec4(dot(p4, xe_c_vs[0]), dot(p4, xe_c_vs[1]), dot(p4, xe_c_vs[2]), dot(p4, xe_c_vs[3]));\n"
+        "\tfloat w = oPos.w;\n"
+        "\tprecise vec4 xe_position = (oPos * xe_ndc_scale) + (xe_ndc_offset * w);\n"
+        "\txe_position.w = w;\n"
+        "#ifdef XE_USER_CLIP\n"
+        "\txe_clip0 = vec4(dot(xe_position, xe_clip_planes[0]), dot(xe_position, xe_clip_planes[1]), dot(xe_position, xe_clip_planes[2]), dot(xe_position, xe_clip_planes[3]));\n"
+        "\txe_clip1 = vec2(dot(xe_position, xe_clip_planes[4]), dot(xe_position, xe_clip_planes[5]));\n"
+        "#endif\n"
+        "\tfloat u = (sx > 0.0) ? uv_rect.z : uv_rect.x;\n"
+        "\tfloat v = (sy > 0.0) ? uv_rect.y : uv_rect.w;\n"
+        "\txe_l0 = vec4(u, v, u, v);\n"
+        "\txe_l1 = vec4(0.0, rot_hdr.w, u, v);\n"
+        "\txe_l2 = vec4(0.0, 0.0, 0.0, clamp(vel_asp.x, 0.0, 1.0));\n"
+        "\txe_l16 = vec4(col_a.rgb * rot_hdr.z, col_a.a);\n"
+        "\txe_l17 = vec4(0.0, 0.0, 0.0, max(w, 0.0));\n"
+        "\tprecise vec4 xe_gl_position = vec4(xe_position.x, -xe_position.y, (xe_position.z * 2.0) - xe_position.w, xe_position.w);\n"
+        "\tgl_Position = xe_gl_position;\n"
+        "}\n");
     return n > 0 && (size_t)n < size;
 }
 
@@ -3678,7 +3865,7 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
     const bool no_normal = fragment && options.no_normal, post_guard = fragment && options.post_guard;
     const bool static_foliage = vertex_stage && options.static_foliage;
     const char *main_at = strstr(body, "\nvoid main()");
-    static char handheld_text[4096]; // (g->pack_lock held)
+    static char handheld_text[6144]; // (g->pack_lock held)
     bool replaced = false;
     if (main_at != 0) {
         if (handheld)
@@ -3690,6 +3877,8 @@ GLuint compile(s_gles *g, GLenum type, const s_shader *shader, const char *defin
                                               options.no_shader_degamma);
         else if (vertex_stage && options.handheld_water)
             replaced = handheld_water_vs_main(body, handheld_text, sizeof(handheld_text));
+        else if (vertex_stage && options.handheld_particle)
+            replaced = handheld_particle_vs_main(body, handheld_text, sizeof(handheld_text));
         else if (fragment && options.early_alpha)
             replaced = early_alpha_foliage_main(body, handheld_text, sizeof(handheld_text), options.no_shader_degamma);
     }
@@ -4311,15 +4500,21 @@ s_text *program_defines(s_gles *g, s_program *p)
         defines->add("#define XE_EXPERIMENT_MEDIUMP 1\n");
         options.mediump = true;
     }
-    if (g->mediump_varyings && material) {
-        defines->add("#define XE_MEDIUMP_VARYINGS 1\n");
-        options.varyings = true;
-    }
-    // HALO3_GLES_HANDHELD_WATER: simplified water VS (v785) + FS (water_templates)
+    // HALO3_GLES_HANDHELD_WATER: animated rippled + refracted + specular water VS (v785) + FS (water_templates)
     const bool water = g->handheld_water && is_water_vs(vertex) && is_water_fs(fragment);
     if (water) {
         options.handheld_water = true;
-        defines->add("#define XE_HANDHELD_WATER 1\n");
+        defines->add("#define XE_HANDHELD_WATER 4\n");
+    }
+    // HALO3_GLES_HANDHELD_PARTICLE (or HALO3_PARTICLES=2): CPU-driven billboard particle VS (v182)
+    const bool particle = !water && g->handheld_particle && is_particle_vs(vertex);
+    if (particle) {
+        options.handheld_particle = true;
+        defines->add("#define XE_HANDHELD_PARTICLE 5\n");
+    }
+    if (g->mediump_varyings && material && !water && !particle) {
+        defines->add("#define XE_MEDIUMP_VARYINGS 1\n");
+        options.varyings = true;
     }
     // the handheld lighting: its value the lightmap fetch (0: the probe or neutral ambient of mode 2's other G-buffer
     // readers); the revision re-keys the programs whenever handheld_main changes (the pipeline chose the variant:
@@ -4344,7 +4539,7 @@ s_text *program_defines(s_gles *g, s_program *p)
         }
         if (g->handheld_bump) {
             options.handheld_bump = true;
-            defines->add("#define XE_HANDHELD_BUMP 2\n");
+            defines->add("#define XE_HANDHELD_BUMP 4\n");
         }
         // HALO3_GLES_SINGLE_PASS: the paired albedo draw's fragment shader merged in (compile(): albedo_text)
         if (is_merged(p->variant) && p->albedo != 0) {
@@ -4369,7 +4564,7 @@ s_text *program_defines(s_gles *g, s_program *p)
     }
     if (p->spec != 0) {
         add_vertex_spec(defines, *p->spec);
-        if (g->no_vfetch_bounds && vertex != 0 && !water) {
+        if (g->no_vfetch_bounds && vertex != 0 && !water && !particle) {
             uint32_t bound = 0;
             for (uint32_t k = 0; k < 32; k++)
                 if ((p->spec->mask & (1u << k)) != 0 && (p->spec->words[k][12] & 0xFFFFu) != 0)
@@ -4388,7 +4583,7 @@ s_text *program_defines(s_gles *g, s_program *p)
         // the interface: the slots the vertex shader writes and the fragment shader reads, packed densely
         uint32_t wanted = fragment != 0 ? fragment->record.inputs : 0u;
         if (water) {
-            wanted = 1u << 0;
+            wanted = (1u << 0) | (1u << 1);
         } else if (options.early_alpha) {
             wanted = 1u << 0;
         } else if (options.no_normal && g->albedo_trim_varyings && fragment != 0) {
@@ -7891,8 +8086,12 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     if (const char *dump = getenv("HALO3_GLES_DUMP_SOURCES"))
         snprintf(g->dump_sources, sizeof(g->dump_sources), "%s", dump);
     if (const char *max = getenv("HALO3_GLES_TEXTURE_MAX")) {
-        g->texture_max_auto = strcmp(max, "auto") == 0;
-        g->texture_max = (uint32_t)strtoul(max, 0, 10);
+        if (strcmp(max, "auto256") == 0)
+            g->texture_max_auto = 2;
+        else if (strcmp(max, "auto") == 0)
+            g->texture_max_auto = 1;
+        else
+            g->texture_max = (uint32_t)strtoul(max, 0, 10);
     }
     g->bc1_565 = env_flag("HALO3_GLES_BC1_565", true);
     g->etc2 = env_flag("HALO3_GLES_ETC2", true);
@@ -8018,6 +8217,7 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     }
     g->no_vfetch_bounds = env_flag("HALO3_GLES_NO_VFETCH_BOUNDS", false);
     g->handheld_water = env_flag("HALO3_GLES_HANDHELD_WATER", false);
+    g->handheld_particle = env_flag("HALO3_GLES_HANDHELD_PARTICLE", env_uint("HALO3_PARTICLES", 0) == 2u);
     g->early_alpha = env_flag("HALO3_GLES_EARLY_ALPHA", false);
     g->no_trans_lights = env_flag("HALO3_GLES_NO_TRANS_LIGHTS", false);
     g->no_shader_degamma = env_uint("HALO3_GLES_NO_SHADER_DEGAMMA", 0);

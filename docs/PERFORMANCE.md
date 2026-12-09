@@ -19,7 +19,30 @@
 - **No profiler in timing runs.** The renderer's pass profiler (`HALO3_GLES_PROFILE`) calls glFinish at each pass
   boundary, so it serialises the CPU and the GPU. It is used only to split a frame, never for frame rates.
 
-## Current settings (2026-12-07)
+## Current settings (2026-12-09 — 1:1 30 FPS Max-Fidelity preset on RG CubeXX)
+
+| Setting | Value | What it does |
+| --- | --- | --- |
+| `HALO3_RESOLUTION` | 360x360 (1:1 default) / 320x320 (Max headroom) / 400x225–512x288 (16:9) | `360x360` is an exact 2× integer upscale to the RG CubeXX's 720×720 LCD (`+26.6%` sharper than 320x320) |
+| `HALO3_UI_RES_SCALE` | `menu` | dynamically scales `_surface_display` to `2×` (**exact 1:1 native 720×720**) on Main Menu, Lobbies, and Pause/Settings menus, dropping to `1×` in 3D combat (`+9 ms/frame` saved) |
+| `HALO3_MENU_4X3` | 1 | uses Bungie's 4:3 authored menu layout on narrow/square displays for larger, crisp menu text |
+| `HALO3_PARTICLES` / `PARTICLE_BUDGET` / `HANDHELD_PARTICLE` | `2` / `256` / `1` | Halo CE-style CPU particle simulator (zero compute shaders) + 55-line GLES billboard VS + dedicated per-frame 256 KB upload buffer (respecting Mali-G31's 262 KB TBO cap) |
+| `HALO3_SHADOW_RES` / `SHADOW_DISTANCE_SCALE` | `256` / `2.5` | compact 256×256 shadow maps with extended fade distance for fast Mali-G31 shadow passes |
+| `HALO3_EVICT_IDLE_FRAMES` / `TEXTURE_MAX` | `300` / `auto256` | evicts unused textures/buffers after ~10 s so Menu → Level transitions stay at ~528 MB RSS / 374 MB free RAM |
+| `HALO3_DETAIL_SCALE` / `LOD_SCALE` / `DECORATOR_SCALE` / `INSTANCE_SCALE` / `NEAR` / `ACTOR_SCALE` | `0.22` / `0.15` / `0.25` / `0.20` / `6` / `0.24` | tuned split-screen detail tier with smooth Hermite foliage fade (no pop-in) and full combat biped/vehicle draw distance |
+| `HALO3_GLES_HANDHELD_BUMP` / `HANDHELD_FOG` / `HANDHELD_WATER` | `1` / `0` / `1` | bump-mapped terrain + L1-SH metallic specular/Fresnel rim (`xe_c_vs[4]` + `xe_c_ps[108]` uploaded via `GLSL_ROWS=2`), real volumetric god-rays, and dual-wave animated refracted sparkling water |
+| `HALO3_GLES_STATIC_FOLIAGE` | foliage VS list | removes per-vertex wind oscillation math on distant tree foliage vertex shaders |
+
+Results (2026-12-09 — 360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live Mali-G31 CPU particles, active moving & combat input scripts, 0 skipped draws):
+
+| Scene & preset | Steady-state FPS | Window median | Window p99 | Peak RSS | GPU images / buffers | Draws issued (skipped) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Main Menu / Lobbies / Pause Menu (native `720x720`)** | **30.0** | **33.3 ms** | — | 528 MB (Menu→S117) | — | 385,969 (**0**) |
+| **Sierra 117 (`010_jungle`, walking deep jungle, AR bursts, grenade, pan)** | **29.8–30.0** | **33.28–33.40 ms** | **35.87–36.89 ms** | **637 MB** | 47.0 / 42.9 MB | 330,964 (**0**) |
+| **Valhalla (`riverworld`, running, AR bursts, 2 grenades, river pan)** | **29.9–30.2** | **32.96–33.46 ms** | **37.00–38.73 ms** | **594 MB** | 45.3 / 39.2 MB | 160,333 (**0**) |
+| **The Covenant (`100_citadel`, moving & firing on beach/ocean)** | **26.2–28.8** | **33.54–34.08 ms** | 55.6–98.7 ms | **683 MB** | 49.7 / 38.2 MB | 60,051 (**0**) |
+
+### Previous settings (2026-12-07)
 
 | Setting | Value | What it does |
 | --- | --- | --- |

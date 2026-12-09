@@ -13,6 +13,7 @@ RG28XX, RG CubeXX).
 - **No Vulkan:** the ICD file names Vulkan 1.0.108, but the library exports no Vulkan entry points.
 - **Limits:**
   - no storage buffers or images in vertex shaders;
+  - `GL_MAX_TEXTURE_BUFFER_SIZE = 65536` texels (**262,144 bytes** for `GL_R32UI` texture buffers): any vertex fetch from a larger upload ring buffer past byte 262,144 reads back as `0`! Dynamic `usamplerBuffer` vertex streams (such as CPU-simulated particles) must use a dedicated `<= 256 KB` upload buffer rather than sharing a multi-megabyte ring buffer;
   - 64 vertex output components, 60 fragment input components;
   - 16 KB uniform blocks, 12 per stage;
   - 4 colour attachments;

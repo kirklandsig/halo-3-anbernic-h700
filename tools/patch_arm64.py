@@ -1238,10 +1238,12 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '                     strstr(main_at, dim) != 0;\n'
        '            }\n'
        '            if (ok) {\n'
-       '                // Matches gles_backend.cpp handheld_main(): reads only c_vs[7,233..238], c_ps[0], b[1], tf10 (+lm)\n'
+       '                // Matches gles_backend.cpp handheld_main(): reads c_vs[4,7,233..238], c_ps[0,108], b[1], tf10 (+tf11/+lm)\n'
+       '                xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 4u * 16u, 16u);\n'
        '                xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 7u * 16u, 16u);\n'
        '                xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 233u * 16u, 6u * 16u);\n'
        '                xe_rows_add(&rows[k_xe_block_float_ps], k_xe_block_float_ps, 0u, 16u);\n'
+       '                xe_rows_add(&rows[k_xe_block_float_ps], k_xe_block_float_ps, 108u * 16u, 16u);\n'
        '                xe_rows_add(&rows[k_xe_block_bool_loop], k_xe_block_bool_loop, 16u, 16u);\n'
        '                xe_rows_add(&rows[k_xe_block_fetch], k_xe_block_fetch, (48u + 10u) * 16u, 16u);\n'
        '                const bool want_tf11 = has_tf11 && glsl_handheld_bump();\n'
@@ -1257,9 +1259,11 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '        }\n'
        '    }\n'
        '    if (has_tf10) {\n'
+       '        xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 4u * 16u, 16u);\n'
        '        xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 7u * 16u, 16u);\n'
        '        xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 233u * 16u, 6u * 16u);\n'
        '        xe_rows_add(&rows[k_xe_block_float_ps], k_xe_block_float_ps, 0u, 16u);\n'
+       '        xe_rows_add(&rows[k_xe_block_float_ps], k_xe_block_float_ps, 108u * 16u, 16u);\n'
        '        xe_rows_add(&rows[k_xe_block_bool_loop], k_xe_block_bool_loop, 16u, 16u);\n'
        '        xe_rows_add(&rows[k_xe_block_fetch], k_xe_block_fetch, (48u + 10u) * 16u, 16u);\n'
        '    }\n'
@@ -1725,7 +1729,206 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '        c.viewport_y = draw->viewport[1];\n'
        '        c.viewport_w = viewport_width;\n'
        '        c.viewport_h = viewport_height;\n'
-       '        c.pixel_center = draw->pixel_center_offset;\n'))
+       '        c.pixel_center = draw->pixel_center_offset;\n'),
+      # Native 2x/Nx crisp UI & HUD (HALO3_UI_RES_SCALE): scale only _surface_display (logical_target 1, PASS 12)
+      # and the back buffer so tonemap, menus, HD TrueType fonts, CHUD, and subtitles render at 640x640 / 720x720
+      # while every 3D geometry, lighting, normal, depth, shadow, and bloom pass stays at 1x (320x320 / 360x360).
+      ('uint32_t g_res_scale = 1;\n',
+       'uint32_t g_res_scale = 1;\nuint32_t g_ui_res_scale = 1;\n'
+       'uint32_t g_ui_res_scale_menu = 0;\nuint32_t g_ui_res_scale_wanted = 0;\n'),
+      ('    if (surface->width == surface->height)\n        return 1u;\n',
+       '    const uint32_t ui_scale = __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED);\n'
+       '    if (ui_scale > g_res_scale && !surface->depth && surface->logical_target == 1u)\n'
+       '        return ui_scale;\n'
+       '    if (surface->width == surface->height)\n        return 1u;\n'),
+      ('    g_back_buffer_width = back_buffer_width;\n'
+       '    g_back_buffer_height = back_buffer_height;\n'
+       '    g_back_buffer = gpu_render_target_create(g_gpu, back_buffer_width * g_res_scale,\n'
+       '                                             back_buffer_height * g_res_scale, k_gpu_format_b8g8r8a8_unorm, 0);\n',
+       '    uint32_t ui_scale = g_res_scale;\n'
+       '    uint32_t ui_menu = 0u;\n'
+       '    if (const char *uscale = getenv("HALO3_UI_RES_SCALE")) {\n'
+       '        if (strcmp(uscale, "menu") == 0 || strcmp(uscale, "auto") == 0 || strcmp(uscale, "2m") == 0) {\n'
+       '            if (2u > ui_scale && g_xenos) { ui_scale = 2u; ui_menu = 2u; }\n'
+       '        } else if (strcmp(uscale, "3m") == 0) {\n'
+       '            if (3u > ui_scale && g_xenos) { ui_scale = 3u; ui_menu = 3u; }\n'
+       '        } else {\n'
+       '            const uint32_t un = uscale[0] >= \'1\' && uscale[0] <= \'3\' && uscale[1] == \'\\0\' ? (uint32_t)(uscale[0] - \'0\') : 0u;\n'
+       '            if (un > ui_scale && g_xenos)\n'
+       '                ui_scale = un;\n'
+       '        }\n'
+       '    }\n'
+       '    g_ui_res_scale_menu = ui_menu;\n'
+       '    __atomic_store_n(&g_ui_res_scale_wanted, ui_scale, __ATOMIC_RELAXED);\n'
+       '    __atomic_store_n(&g_ui_res_scale, ui_scale, __ATOMIC_RELAXED);\n'
+       '    g_back_buffer_width = back_buffer_width;\n'
+       '    g_back_buffer_height = back_buffer_height;\n'
+       '    g_back_buffer = gpu_render_target_create(g_gpu, back_buffer_width * ui_scale,\n'
+       '                                             back_buffer_height * ui_scale, k_gpu_format_b8g8r8a8_unorm, 0);\n'),
+      ('    entry->scale = g_res_scale;\n'
+       '    entry->host_width = entry->width * g_res_scale;\n'
+       '    entry->host_height = entry->height * g_res_scale;\n',
+       '    const uint32_t ui_scale = __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED);\n'
+       '    entry->scale = ui_scale;\n'
+       '    entry->host_width = entry->width * ui_scale;\n'
+       '    entry->host_height = entry->height * ui_scale;\n'),
+      ('unsigned int PORT_MS_ABI port_vk_render_resolution_scale(void)\n{\n    return __atomic_load_n(&g_res_scale, __ATOMIC_RELAXED);\n}\n',
+       'unsigned int PORT_MS_ABI port_vk_render_resolution_scale(void)\n{\n    return __atomic_load_n(&g_res_scale, __ATOMIC_RELAXED);\n}\n\n'
+       'unsigned int PORT_MS_ABI port_vk_ui_res_scale(void)\n{\n    return __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED);\n}\n\n'
+       'extern "C" void PORT_MS_ABI port_vk_set_ui_menu_active(int active)\n{\n'
+       '    const uint32_t menu_scale = g_ui_res_scale_menu;\n'
+       '    const uint32_t base_scale = __atomic_load_n(&g_res_scale, __ATOMIC_RELAXED);\n'
+       '    if (menu_scale <= base_scale)\n'
+       '        return;\n'
+       '    static uint32_t s_inactive_frames = 0u;\n'
+       '    if (active != 0) {\n'
+       '        s_inactive_frames = 0u;\n'
+       '        __atomic_store_n(&g_ui_res_scale_wanted, menu_scale, __ATOMIC_RELEASE);\n'
+       '    } else if (++s_inactive_frames >= 6u) {\n'
+       '        s_inactive_frames = 6u;\n'
+       '        __atomic_store_n(&g_ui_res_scale_wanted, base_scale, __ATOMIC_RELEASE);\n'
+       '    }\n'
+       '}\n\n'
+       'static const void *g_particle_vb_data = 0;\n'
+       'static uint32_t g_particle_vb_dirty_gen = 0;\n'
+       'static uint32_t g_particle_vb_dirty_bytes = 0;\n'
+       'extern "C" void PORT_MS_ABI port_vk_particle_vb_dirty(const void *vb_data, unsigned int bytes)\n{\n'
+       '    __atomic_store_n(&g_particle_vb_data, vb_data, __ATOMIC_RELEASE);\n'
+       '    __atomic_store_n(&g_particle_vb_dirty_bytes, bytes, __ATOMIC_RELEASE);\n'
+       '    __atomic_add_fetch(&g_particle_vb_dirty_gen, 1u, __ATOMIC_ACQ_REL);\n'
+       '}\n'),
+      ('s_ring g_rings[GPU_FRAMES_MAX];\n',
+       's_ring g_rings[GPU_FRAMES_MAX];\n'
+       'static s_gpu_buffer *g_particle_gpu_buf[GPU_FRAMES_MAX] = {};\n'
+       'static uint8_t *g_particle_gpu_mapped[GPU_FRAMES_MAX] = {};\n'
+       'static uint32_t g_particle_gpu_addr[GPU_FRAMES_MAX][2] = {};\n'
+       'static uint32_t g_particle_gpu_gen[GPU_FRAMES_MAX] = {};\n'
+       'static uint32_t g_particle_gpu_size[GPU_FRAMES_MAX] = {};\n'
+       'static uint32_t g_particle_gpu_prev_bytes[GPU_FRAMES_MAX] = {};\n'),
+      ('        free(g_rings[i].vertices);\n'
+       '        g_rings[i].vertices = nullptr;\n',
+       '        free(g_rings[i].vertices);\n'
+       '        g_rings[i].vertices = nullptr;\n'
+       '        if (g_particle_gpu_buf[i] != 0)\n'
+       '            gpu_buffer_destroy(g_gpu, g_particle_gpu_buf[i]);\n'
+       '        g_particle_gpu_buf[i] = 0;\n'
+       '        g_particle_gpu_mapped[i] = 0;\n'
+       '        g_particle_gpu_size[i] = 0;\n'
+       '        g_particle_gpu_gen[i] = 0;\n'
+       '        g_particle_gpu_prev_bytes[i] = 0;\n'),
+      ('    if (stream.key != 0) {\n',
+       '    // HALO3_PARTICLES=2: dedicated per-frame 256 KB upload buffer for CPU-simulated particles.\n'
+       '    // Must run BEFORE stream.key != 0 because D3DCOMMON_D3DCREATED sets stream.key == 0, which\n'
+       '    // previously pushed particles into the 17.5 MB ring buffer past Mali-G31\'s 262 KB TBO limit!\n'
+       '    if (stream.data != 0 && stream.data == __atomic_load_n(&g_particle_vb_data, __ATOMIC_ACQUIRE)) {\n'
+       '        const uint32_t fi = gpu_frame_index(g_gpu);\n'
+       '        const uint32_t cap_bytes = stream.size > 262144u ? 262144u : stream.size;\n'
+       '        if (g_particle_gpu_buf[fi] == 0 || g_particle_gpu_size[fi] != cap_bytes) {\n'
+       '            if (g_particle_gpu_buf[fi] != 0)\n'
+       '                gpu_buffer_retire(g_gpu, g_particle_gpu_buf[fi]);\n'
+       '            g_particle_gpu_buf[fi] = gpu_buffer_create(g_gpu, cap_bytes, k_gpu_buffer_storage, k_gpu_memory_upload);\n'
+       '            g_particle_gpu_mapped[fi] = g_particle_gpu_buf[fi] ? (uint8_t *)gpu_buffer_mapped(g_gpu, g_particle_gpu_buf[fi]) : 0;\n'
+       '            g_particle_gpu_size[fi] = g_particle_gpu_buf[fi] ? cap_bytes : 0u;\n'
+       '            g_particle_gpu_gen[fi] = 0u;\n'
+       '            g_particle_gpu_prev_bytes[fi] = 0u;\n'
+       '            if (g_particle_gpu_mapped[fi] != 0)\n'
+       '                memset(g_particle_gpu_mapped[fi], 0, cap_bytes);\n'
+       '            if (g_particle_gpu_buf[fi] != 0 && g_xe_device_addresses)\n'
+       '                gpu_buffer_device_address(g_gpu, g_particle_gpu_buf[fi], &g_particle_gpu_addr[fi][0], &g_particle_gpu_addr[fi][1]);\n'
+       '        }\n'
+       '        if (g_particle_gpu_buf[fi] != 0 && g_particle_gpu_mapped[fi] != 0) {\n'
+       '            const uint32_t pgen = __atomic_load_n(&g_particle_vb_dirty_gen, __ATOMIC_ACQUIRE);\n'
+       '            if (g_particle_gpu_gen[fi] != pgen) {\n'
+       '                uint32_t dirty_bytes = __atomic_load_n(&g_particle_vb_dirty_bytes, __ATOMIC_ACQUIRE);\n'
+       '                if (dirty_bytes == 0u || dirty_bytes > cap_bytes)\n'
+       '                    dirty_bytes = cap_bytes;\n'
+       '                const uint32_t up_bytes = dirty_bytes > g_particle_gpu_prev_bytes[fi] ? dirty_bytes : g_particle_gpu_prev_bytes[fi];\n'
+       '                copy_upload_bytes(g_particle_gpu_mapped[fi], (const uint8_t *)stream.data, up_bytes);\n'
+       '                g_particle_gpu_prev_bytes[fi] = dirty_bytes;\n'
+       '                g_particle_gpu_gen[fi] = pgen;\n'
+       '            }\n'
+       '            xe_location(g_particle_gpu_addr[fi], stream.offset, &out->address_lo, &out->address_hi);\n'
+       '            *out_buffer = g_particle_gpu_buf[fi];\n'
+       '            out->size_bytes = cap_bytes > stream.offset ? cap_bytes - stream.offset : 0u;\n'
+       '            return true;\n'
+       '        }\n'
+       '    }\n'
+       '    if (stream.key != 0) {\n'),
+      ('    __atomic_store_n(&g_res_scale, res_scale, __ATOMIC_RELAXED);\n'
+       '    g_back_buffer = gpu_render_target_create(g_gpu, width * g_res_scale, height * g_res_scale,\n'
+       '                                             k_gpu_format_b8g8r8a8_unorm, 0);\n',
+       '    __atomic_store_n(&g_res_scale, res_scale, __ATOMIC_RELAXED);\n'
+       '    uint32_t ui_scale = __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED);\n'
+       '    if (ui_scale < res_scale)\n'
+       '        ui_scale = res_scale;\n'
+       '    __atomic_store_n(&g_ui_res_scale, ui_scale, __ATOMIC_RELAXED);\n'
+       '    g_back_buffer = gpu_render_target_create(g_gpu, width * ui_scale, height * ui_scale,\n'
+       '                                             k_gpu_format_b8g8r8a8_unorm, 0);\n'),
+      ('            const uint32_t w = display ? scanout_desc.width : g_back_buffer_width * g_res_scale;\n'
+       '            const uint32_t h = display ? scanout_desc.height : g_back_buffer_height * g_res_scale;\n',
+       '            const uint32_t ui_scale = __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED);\n'
+       '            const uint32_t w = display ? scanout_desc.width : g_back_buffer_width * ui_scale;\n'
+       '            const uint32_t h = display ? scanout_desc.height : g_back_buffer_height * ui_scale;\n'),
+      # Enable single-pass UI shell promotion on GLES too (shell_begin/end use only g_gpu calls, zero g_vk).
+      # Collapses 4-strip (320x80 x 4) Campaign/Theater/MP Lobby into 1 pass -> 18-20 FPS -> 30 FPS.
+      ('    if (g_vk && entry && shader_pack_get_xenos(g_pack, entry->xenos, &ps))\n'
+       '        entry->shell_coordinates = shell_pixel_coordinates(*entry, ps, code, words, host != 0, dynamic_loops != 0);\n',
+       '    if ((g_vk || g_gpu) && entry && shader_pack_get_xenos(g_pack, entry->xenos, &ps))\n'
+       '        entry->shell_coordinates = shell_pixel_coordinates(*entry, ps, code, words, host != 0, dynamic_loops != 0);\n'),
+      ('    return g_vk && g_xenos && !g_active_query && !g_export.base && g_present_resolve < 0;\n',
+       '    return (g_vk || g_gpu) && g_xenos && !g_active_query && !g_export.base && g_present_resolve < 0;\n'),
+      # Faster stale texture/buffer eviction on 1 GB GLES handhelds (default 300 frames ~10s vs 2700 ~90-135s)
+      # so Main Menu -> Campaign frees Main Menu textures & buffers quickly instead of exhausting RAM.
+      ('    const uint32_t rate = configured_frame_rate();\n'
+       '    uint32_t idle_frames = (rate != 0u ? rate : 120u) * 45u;\n'
+       '    if (idle_frames < 2700u)\n'
+       '        idle_frames = 2700u;\n'
+       '    if (idle_frames > 10800u)\n'
+       '        idle_frames = 10800u;\n'
+       '    const uint32_t now = g_presented;\n'
+       '    if (now < idle_frames)\n'
+       '        return;\n'
+       '\n'
+       '    constexpr uint32_t k_scan_budget = 64u;\n'
+       '    constexpr uint32_t k_evict_cap = 8u;\n',
+       '    const uint32_t rate = configured_frame_rate();\n'
+       '    uint32_t idle_frames = (rate != 0u ? rate : 120u) * 45u;\n'
+       '    if (!g_vk) {\n'
+       '        static uint32_t gles_idle = 0u;\n'
+       '        if (gles_idle == 0u) {\n'
+       '            const char *ev = getenv("HALO3_EVICT_IDLE_FRAMES");\n'
+       '            const unsigned long v = ev ? strtoul(ev, 0, 10) : 0ul;\n'
+       '            gles_idle = (v >= 60ul && v <= 10800ul) ? (uint32_t)v : 300u;\n'
+       '        }\n'
+       '        idle_frames = gles_idle;\n'
+       '    } else {\n'
+       '        if (idle_frames < 2700u)\n'
+       '            idle_frames = 2700u;\n'
+       '        if (idle_frames > 10800u)\n'
+       '            idle_frames = 10800u;\n'
+       '    }\n'
+       '    const uint32_t now = g_presented;\n'
+       '    if (now < idle_frames)\n'
+       '        return;\n'
+       '\n'
+       '    const uint32_t k_scan_budget = !g_vk ? 192u : 64u;\n'
+       '    const uint32_t k_evict_cap = !g_vk ? 24u : 8u;\n'),
+      ('    evict_stale_gpu_resources();\n'
+       '    g_frame_resolve_count = 0;\n'
+       '}\n',
+       '    evict_stale_gpu_resources();\n'
+       '    g_frame_resolve_count = 0;\n'
+       '    if (g_ui_res_scale_menu > g_res_scale) {\n'
+       '        const uint32_t want = __atomic_load_n(&g_ui_res_scale_wanted, __ATOMIC_ACQUIRE);\n'
+       '        if (want >= g_res_scale && want != __atomic_load_n(&g_ui_res_scale, __ATOMIC_RELAXED)) {\n'
+       '            char ubuf[96];\n'
+       '            snprintf(ubuf, sizeof(ubuf), "ui scale -> %ux (%ux%u)\\n", want, g_back_buffer_width * want, g_back_buffer_height * want);\n'
+       '            log_text(ubuf);\n'
+       '            __atomic_store_n(&g_ui_res_scale, want, __ATOMIC_RELAXED);\n'
+       '            port_vk_resize_back_buffer(g_back_buffer_width, g_back_buffer_height, g_res_scale);\n'
+       '        }\n'
+       '    }\n'
+       '}\n'))
 
 # Headless frame timing: HALO3_FRAME_STATS with the null device (HALO3_VULKAN=0), whose frames the Vulkan renderer's
 # report (vulkan_device.cpp) never sees. The H700 port's CPU gate is measured with it.
@@ -2137,7 +2340,8 @@ patch('port/sdk/runtime/port_config.c',
        '    }\n'
        'HANDHELD_SETTING(int, port_config_render_tier, (int)handheld_value("HALO3_RENDER_TIER", 1, 1, 4, number_of))\n'
        'HANDHELD_SETTING(int, port_config_motion_blur, (int)handheld_value("HALO3_MOTION_BLUR", 1, 0, 1, handheld_flag_of))\n'
-       'HANDHELD_SETTING(int, port_config_particles, (int)handheld_value("HALO3_PARTICLES", 1, 0, 1, handheld_flag_of))\n'
+       'HANDHELD_SETTING(int, port_config_particles, (int)handheld_value("HALO3_PARTICLES", 1, 0, 2, number_of))\n'
+       'HANDHELD_SETTING(int, port_config_particle_budget, (int)handheld_value("HALO3_PARTICLE_BUDGET", 320, 32, 4096, number_of))\n'
        'HANDHELD_SETTING(int, port_config_optional_resources,\n'
        '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
@@ -2165,7 +2369,64 @@ patch('port/sdk/runtime/port_config.c',
        '                 (int)handheld_value("HALO3_HUD_FULL_HEIGHT", 1, 0, 1, handheld_flag_of))\n'
        '// HALO3_ACTOR_SCALE (0.45: draw distance scale for bipeds, vehicles, and giants — 5x farther than Stage 36 0.09 without drawing hidden actors 200m away)\n'
        'HANDHELD_SETTING(float, port_config_actor_scale,\n'
-       '                 (float)handheld_value("HALO3_ACTOR_SCALE", 45, 5, 100, decimal_of) / 100.0f)\n'))
+       '                 (float)handheld_value("HALO3_ACTOR_SCALE", 45, 5, 100, decimal_of) / 100.0f)\n'
+       '// HALO3_MENU_4X3 (1: use Halo 3 640x480 4:3 menu layouts on narrow/1:1 displays instead of 1152x640 widescreen)\n'
+       'HANDHELD_SETTING(int, port_config_menu_4x3,\n'
+       '                 (int)handheld_value("HALO3_MENU_4X3", 1, 0, 1, handheld_flag_of))\n'
+       '// HALO3_SHADOW_DISTANCE_SCALE (1.0: vanilla; >1.0 e.g. 2.0: smoothly fade dynamic shadows nearer to save heavy-combat GPU)\n'
+       'HANDHELD_SETTING(float, port_config_shadow_distance_scale,\n'
+       '                 (float)handheld_value("HALO3_SHADOW_DISTANCE_SCALE", 100, 50, 500, decimal_of) / 100.0f)\n'))
+# 1:1 / narrow display menu readability + native 2x HD font rasterization + 44 MB HD atlas RAM savings:
+# - Use Bungie's 640x480 (4:3) menu layout on square/narrow displays (HALO3_MENU_4X3=1) so menus aren't shrunk by 1152px width.
+# - Rasterize TrueType HD font glyphs at HALO3_UI_RES_SCALE (2x = 640x640 / 720x720) in port_hd_place_glyph.
+# - Shrink g_hd_atlas from 2048x2048 (16 MB CPU + 16 MB GPU) to 1024x512 (2 MB CPU + 2 MB GPU) and keep g_sdf_atlas
+#   lazy instead of reserving 16 MB unused at boot -> instant 44 MB RAM+VRAM savings on 972 MB H700.
+patch('tu/interfacelibxbox/interface_constants.cpp',
+      ('#include "interface/user_interface_shared_globals.h"\n',
+       '#include "interface/user_interface_shared_globals.h"\n#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" int __cdecl port_config_menu_4x3(void); // HALO3_MENU_4X3 (patch_arm64.py)\n#endif\n'),
+      ('    if (rasterizer_main_get_video_mode()->fIsWideScreen != 0)\n        return result;\n',
+       '    if (rasterizer_main_get_video_mode()->fIsWideScreen != 0) {\n'
+       '        if (port_config_menu_4x3() != 0 &&\n'
+       '            c_rasterizer::render_globals.width > 0 && c_rasterizer::render_globals.height > 0 &&\n'
+       '            c_rasterizer::render_globals.width * 10 < c_rasterizer::render_globals.height * 14)\n'
+       '            return _authored_ui_aspect_ratio_sixteen_by_nine; // k_authored_ui_dimensions[1] = {640, 480}\n'
+       '        return result;\n'
+       '    }\n'))
+patch('tu/interfacelibxbox/user_interface_window_manager.cpp',
+      ('#include "tag_files/string_ids.h"\n',
+       '#include "tag_files/string_ids.h"\n#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" void __cdecl port_vk_set_ui_menu_active(int active); // HALO3_UI_RES_SCALE=menu (patch_arm64.py)\n#endif\n'),
+      ('        window_manager_update_sound_fade(fade_state, current_milliseconds);\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '        {\n'
+       '            bool hi_ui = window_game_is_ui_shell();\n'
+       '            if (!hi_ui) {\n'
+       '                for (long wi = 0; wi < k_number_of_windows && !hi_ui; wi++) {\n'
+       '                    for (long si = 0; si < screenCount(screen_stacks, (e_window_index)wi); si++) {\n'
+       '                        if (screen_stacks->m_screens[wi][si]->should_render(0)) {\n'
+       '                            hi_ui = true;\n'
+       '                            break;\n'
+       '                        }\n'
+       '                    }\n'
+       '                }\n'
+       '            }\n'
+       '            port_vk_set_ui_menu_active(hi_ui ? 1 : 0);\n'
+       '        }\n'
+       '#endif\n'
+       '        window_manager_update_sound_fade(fade_state, current_milliseconds);\n'))
+patch('tu/graphicslibxbox/rasterizer_text.cpp',
+      ('D3DTexture *port_hd_place_glyph(int slot, float screen_scale, real_rectangle2d *position,\n',
+       'extern "C" unsigned int port_vk_ui_res_scale(void);\n'
+       'D3DTexture *port_hd_place_glyph(int slot, float screen_scale, real_rectangle2d *position,\n'),
+      ('    const float px = retail.strike_size * screen_scale;\n',
+       '    const unsigned int ui_scale = port_vk_ui_res_scale();\n'
+       '    const float px = retail.strike_size * screen_scale * (ui_scale > 1u ? (float)ui_scale : 1.0f);\n'))
+patch('port/probe/extra/guide_ingame_ui.cpp',
+      ('const int k_hd_atlas_width = 2048;\nconst int k_hd_atlas_height = 2048;\n',
+       'const int k_hd_atlas_width = 1024;\nconst int k_hd_atlas_height = 512;\n'),
+      ('void port_ui_hd_text_reserve_atlases()\n{\n    // At shell start, before maps fill the memory below 4 GB; drawing packs glyphs in later.\n    create_hd_atlas_texture(g_hd_atlas, "HD");\n    create_hd_atlas_texture(g_sdf_atlas, "SDF");\n}\n',
+       'void port_ui_hd_text_reserve_atlases()\n{\n    // At shell start, before maps fill the memory below 4 GB; SDF stays lazy to save 16 MB on 1 GB handhelds.\n    create_hd_atlas_texture(g_hd_atlas, "HD");\n}\n'))
 # 1:1 / narrow display polish (e.g. RG CubeXX 720x720 at 360x360):
 # - Diagonal-FOV match against 16:9 so square screens avoid 42.5-deg tunnel vision (giving ~58.6 deg H x V) while
 #   keeping frustum culling, shadows, zoom scopes, and first-person weapon scaling consistent.
@@ -2242,7 +2503,8 @@ patch('tu/graphicslibxbox/render_cameras.cpp',
 patch('tu/graphicslibxbox/render_objects_static_lighting.cpp',
       ('#include "render/render_static_lighting_storage.h"\n',
        '#include "render/render_static_lighting_storage.h"\n#if !defined(_XBOX) || defined(__clang__)\n'
-       'extern "C" float __cdecl port_config_actor_scale(void); // HALO3_ACTOR_SCALE (patch_arm64.py)\n#endif\n'),
+       'extern "C" float __cdecl port_config_actor_scale(void); // HALO3_ACTOR_SCALE (patch_arm64.py)\n'
+       'extern "C" float __cdecl port_config_shadow_distance_scale(void); // HALO3_SHADOW_DISTANCE_SCALE (patch_arm64.py)\n#endif\n'),
       ('        } else {\n'
        '            scale = PIN(g_player_render_tuning.distance_scale, 0.001f, 1.0f);\n'
        '        }\n'
@@ -2267,6 +2529,12 @@ patch('tu/graphicslibxbox/render_objects_static_lighting.cpp',
        '#else\n'
        '        parameters.lod_distance *= scale;\n'
        '#endif\n'),
+      ('    float shadow_distance = g_shadow_fade_distance_scale * distance;\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    float shadow_distance = g_shadow_fade_distance_scale * port_config_shadow_distance_scale() * distance;\n'
+       '#else\n'
+       '    float shadow_distance = g_shadow_fade_distance_scale * distance;\n'
+       '#endif\n'),
       ('    // Extend the object fades after computing the shadow alpha at the real distance.\n'
        '    const float draw_distance_scale = port_config_draw_distance();\n'
        '    distance /= draw_distance_scale;\n',
@@ -2275,21 +2543,56 @@ patch('tu/graphicslibxbox/render_objects_static_lighting.cpp',
        '    if (draw_distance_scale < 1.0f && (object_type == 0 || object_type == 1 || object_type == 12))\n'
        '        draw_distance_scale = 1.0f;\n'
        '    distance /= draw_distance_scale;\n'))
-# HALO3_INSTANCE_SCALE fades instances by screen size, so a fern two metres away went with the distant pines: within
-# HALO3_INSTANCE_NEAR world units of the camera an instance keeps its full fade range
+# Smooth decorator (grass/ground foliage) fade when HALO3_DECORATOR_SCALE or HALO3_DRAW_DISTANCE shrinks draw distance:
+# widen the vertex-shader fade ramp (fade_start <= 0.35 * fade_end) and disable early_cull_fraction so whole decorator
+# patches never pop in or out abruptly before every grass blade fades smoothly into the ground.
+patch('tu/graphicslibxbox/render_structure.cpp',
+      ('            const float fade_start = set->fade_start * pixel_scale;\n'
+       '            const float fade_end = set->fade_end * pixel_scale;\n'
+       '            const float radius = group.instance_shader_parameters.l;\n'
+       '            if (distance3d(&group.bounding_center, &camera_position) > (1.0f - set->early_cull_fraction) * (radius + fade_end))\n'
+       '                continue;\n',
+       '            const float fade_end = set->fade_end * pixel_scale;\n'
+       '            float fade_start = set->fade_start * pixel_scale;\n'
+       '            const float radius = group.instance_shader_parameters.l;\n'
+       '            const float cull_dist = pixel_scale < 0.99f ? (radius + fade_end)\n'
+       '                : (1.0f - set->early_cull_fraction) * (radius + fade_end);\n'
+       '            if (pixel_scale < 0.99f && fade_start > fade_end * 0.35f)\n'
+       '                fade_start = fade_end * 0.35f;\n'
+       '            if (distance3d(&group.bounding_center, &camera_position) > cull_dist)\n'
+       '                continue;\n'))
+# HALO3_INSTANCE_SCALE fades instances by screen size; replace the abrupt step at HALO3_INSTANCE_NEAR with a smooth
+# cubic transition from 1.0 (full foliage within near_units) down to scale over (near_units*2 + 8) world units so
+# ferns, bushes, and trees fade smoothly via Halo 3's alpha fade instead of popping abruptly in front of the player.
 patch('tu/blamlibxbox/visibility_collection_structure.cpp',
       ('#include <ppcintrinsics.h>\n',
        '#include <ppcintrinsics.h>\n#if !defined(_XBOX) || defined(__clang__)\n'
-       'extern "C" float __cdecl port_config_instance_near(void); // HALO3_INSTANCE_NEAR (patch_arm64.py)\n#endif\n'),
+       'extern "C" float __cdecl port_config_instance_near(void); // HALO3_INSTANCE_NEAR (patch_arm64.py)\n'
+       'extern "C" double __cdecl sqrt(double);\n#endif\n'),
       ('   diameter=(long)((float)diameter*scale);\n',
        '#if !defined(_XBOX) || defined(__clang__)\n'
        '   const float near_units=port_config_instance_near();\n'
-       '   const real_point3d *eye=&view->render_camera_state.position;\n'
-       '   const float dx=geometry->world_bounding_sphere_center.x-eye->x,dy=geometry->world_bounding_sphere_center.y-eye->y,\n'
-       '               dz=geometry->world_bounding_sphere_center.z-eye->z,reach=near_units+geometry->world_bounding_sphere_radius;\n'
-       '   if(!(near_units>0.0f && dx*dx+dy*dy+dz*dz<reach*reach))\n'
-       '#endif\n'
-       '   diameter=(long)((float)diameter*scale);\n'))
+       '   float eff_scale=scale;\n'
+       '   if(near_units>0.0f){\n'
+       '    const real_point3d *eye=&view->render_camera_state.position;\n'
+       '    const float dx=geometry->world_bounding_sphere_center.x-eye->x,dy=geometry->world_bounding_sphere_center.y-eye->y,\n'
+       '                dz=geometry->world_bounding_sphere_center.z-eye->z;\n'
+       '    const float dist2=dx*dx+dy*dy+dz*dz,reach=near_units+geometry->world_bounding_sphere_radius;\n'
+       '    if(dist2<=reach*reach){\n'
+       '     eff_scale=1.0f;\n'
+       '    }else{\n'
+       '     const float blend=near_units*2.0f+8.0f,far_r=reach+blend;\n'
+       '     if(dist2<far_r*far_r){\n'
+       '      float t=((float)sqrt((double)dist2)-reach)/blend;\n'
+       '      t=t*t*(3.0f-2.0f*t);\n'
+       '      eff_scale=1.0f+(scale-1.0f)*t;\n'
+       '     }\n'
+       '    }\n'
+       '   }\n'
+       '   diameter=(long)((float)diameter*eff_scale);\n'
+       '#else\n'
+       '   diameter=(long)((float)diameter*scale);\n'
+       '#endif\n'))
 patch('tu/blamlibxbox/main_render.cpp',
       ('extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n#endif\n',
        'extern "C" int __cdecl port_config_splitscreen_full_quality(void);\n'
@@ -2300,17 +2603,16 @@ patch('tu/blamlibxbox/main_render.cpp',
        'extern "C" float __cdecl port_config_instance_scale(void); // HALO3_INSTANCE_SCALE (ditto)\n'
        'extern "C" float __cdecl port_config_object_scale(void); // HALO3_OBJECT_SCALE (ditto)\n'
        'extern "C" int __cdecl port_config_particles(void); // HALO3_PARTICLES (ditto)\n#endif\n'),
-      # HALO3_PARTICLES=0: the GPU particles are not drawn (particle_system_render), so their GPU spawn and update
-      # (memexport passes: compute dispatches on the GLES backend, every frame) are not run either. Contrails and light
-      # volumes are still drawn and keep theirs.
+      # HALO3_PARTICLES=0: skip GPU particles completely. HALO3_PARTICLES=2: Halo CE-style CPU particles (zero compute
+      # shaders; c_contrail_gpu::spawn_all + particle_block_frame_advance_all run on CPU, contrail/light_volume stay off).
       ('    c_particle_emitter_gpu::spawn_all();\n    c_particle_emitter_gpu::frame_advance_all(elapsed);\n',
-       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() != 0) {\n#endif\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() == 1) {\n#endif\n'
        '    c_particle_emitter_gpu::spawn_all();\n    c_particle_emitter_gpu::frame_advance_all(elapsed);\n'
        '#if !defined(_XBOX) || defined(__clang__)\n    }\n#endif\n'),
       ('    c_contrail_gpu::spawn_all();\n    particle_block_frame_advance_all(elapsed);\n',
-       '    c_contrail_gpu::spawn_all();\n'
-       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() != 0)\n#endif\n'
-       '    particle_block_frame_advance_all(elapsed);\n'),
+       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() != 0) {\n#endif\n'
+       '    c_contrail_gpu::spawn_all();\n    particle_block_frame_advance_all(elapsed);\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n    }\n#endif\n'),
       ('    const s_player_tuning *tuning = &g_game_tuning_players[player_count - 1];\n',
        '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_render_tier() > player_count)\n'
        '        player_count = port_config_render_tier();\n#endif\n'
@@ -2339,11 +2641,385 @@ patch('tu/graphicslibxbox/render_lightmap_shadows.cpp',
        '    g_motion_blur_enabled = g_effect_render_globals->render_unknown0 && port_config_motion_blur() != 0;\n'
        '#else\n    g_motion_blur_enabled = g_effect_render_globals->render_unknown0;\n#endif\n'))
 patch('tu/blamlibxbox/particle_system.cpp',
-      ('extern "C" void particle_system_render(c_particle_system *system, long user_index, bool first_person, long pass)\n{\n',
+      ('__forceinline void c_particle_emitter_gpu::initialize_for_map() {\n'
+       '    initialize_shaders();\n'
+       '    g_particle_block_queue_system.current->count = 0;\n'
+       '    g_particle_block_queue_system.next->count = 0;\n'
+       '    data_make_valid(g_particle_gpu_block_data);\n'
+       '    data_make_valid((s_data_array *)g_particle_emitter_gpu_data);\n',
        '#if !defined(_XBOX) || defined(__clang__)\n'
        'extern "C" int __cdecl port_config_particles(void); // HALO3_PARTICLES (patch_arm64.py, handheld detail)\n#endif\n'
+       '__forceinline void c_particle_emitter_gpu::initialize_for_map() {\n'
+       '    initialize_shaders();\n'
+       '    g_particle_block_queue_system.current->count = 0;\n'
+       '    g_particle_block_queue_system.next->count = 0;\n'
+       '    data_make_valid(g_particle_gpu_block_data);\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    // Mali-G31 GL_MAX_TEXTURE_BUFFER_SIZE is 65536 R32UI texels (262144 bytes = 3276 particles @ 80B).\n'
+       '    // Cap GPU particle row pool at 200 rows (3200 slots = 256000 bytes < 262144) so slots never wrap out of view.\n'
+       '    if (port_config_particles() == 2 && ((s_data_array *)g_particle_emitter_gpu_data)->maximum_count > 200)\n'
+       '        ((s_data_array *)g_particle_emitter_gpu_data)->maximum_count = 200;\n#endif\n'
+       '    data_make_valid((s_data_array *)g_particle_emitter_gpu_data);\n'),
+      ('extern "C" void particle_system_render(c_particle_system *system, long user_index, bool first_person, long pass)\n{\n',
        'extern "C" void particle_system_render(c_particle_system *system, long user_index, bool first_person, long pass)\n{\n'
-       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() == 0)\n        return;\n#endif\n'))
+       '#if !defined(_XBOX) || defined(__clang__)\n    if (port_config_particles() == 0 || (port_config_particles() == 2 && pass == 2))\n        return;\n#endif\n'))
+# Halo CE-style CPU particle simulator (HALO3_PARTICLES=2, zero compute shaders):
+# Replaces Xbox 360's 7,497-line particle_update & 1,722-line particle_spawn memexport compute shaders with native CPU
+# simulation (~0.05 ms/frame on Cortex-A53) driving Bungie's real particle textures & blend states through a 55-line
+# billboard VS (handheld_particle_vs_main in gles_backend.cpp).
+patch('include/effects/editable_property.h',
+      ('    __forceinline bool is_constant_over_time() const { return (m_flags & 0x80) != 0; }\n',
+       '    __forceinline bool is_constant_over_time() const { return (m_flags & 0x80) != 0; }\n'
+       '    template<class T> __forceinline void evaluate_color(const T *states, real_rgb_color *out) const\n'
+       '    {\n'
+       '        if (m_function.m_data.size > 0 && m_function.m_data.address != 0) {\n'
+       '            m_function.evaluate_color(states->get_state_value(m_input), states->get_state_value(m_range), out);\n'
+       '        } else {\n'
+       '            out->red = 1.0f; out->green = 1.0f; out->blue = 1.0f;\n'
+       '        }\n'
+       '    }\n'))
+patch('include/effects/particle_emitter_definitions.h',
+      ('    __forceinline unsigned long get_used_particle_states() const { return m_used_particle_states; }\n',
+       '    __forceinline unsigned long get_used_particle_states() const { return m_used_particle_states; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_size() const { return m_particle_size; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_scale() const { return m_particle_scale; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_tint() const { return m_particle_tint; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_alpha() const { return m_particle_alpha; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_alpha_black_point() const { return m_particle_alpha_black_point; }\n'
+       '    __forceinline const c_editable_property<c_particle_state_list> &get_particle_rotation() const { return m_particle_rotation; }\n'))
+patch('tu/graphicslibxbox/contrail_gpu.cpp',
+      ('void c_contrail_gpu::spawn_all()\n{\n    particle_block_queue_system &frames = g_particle_block_queue_system;\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" int __cdecl port_config_particles(void);\n#endif\n'
+       'void c_contrail_gpu::spawn_all()\n{\n    particle_block_queue_system &frames = g_particle_block_queue_system;\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (port_config_particles() == 2) { frames.next->count = 0; frames.current->count = 0; return; }\n#endif\n'))
+patch('tu/graphicslibxbox/particle_block.cpp',
+      ('extern "C" void particle_block_frame_advance_all(float dt)\n{\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" int __cdecl port_config_particles(void);\n'
+       'extern "C" int __cdecl port_config_particle_budget(void);\n'
+       'extern "C" void __cdecl port_vk_particle_vb_dirty(const void *vb_data, unsigned int bytes);\n'
+       'static void particle_cpu_frame_advance_all(float dt);\n'
+       '#endif\n'
+       'extern "C" void particle_block_frame_advance_all(float dt)\n{\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (port_config_particles() == 2) { particle_cpu_frame_advance_all(dt); return; }\n#endif\n'),
+      ('    if (flag_test_mask(particle->flags2, 10))\n'
+       '        particle_block_restore_atmosphere_constants();\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (flag_test_mask(particle->flags2, 10) && port_config_particles() != 2)\n'
+       '#else\n'
+       '    if (flag_test_mask(particle->flags2, 10))\n'
+       '#endif\n'
+       '        particle_block_restore_atmosphere_constants();\n'),
+      ('    if (flag_test_mask(particle->flags2, 11)) {\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (flag_test_mask(particle->flags2, 11) && port_config_particles() != 2) {\n'
+       '#else\n'
+       '    if (flag_test_mask(particle->flags2, 11)) {\n'
+       '#endif\n'),
+      ('    DWORD cull_mode;\n'
+       '    if (flag_test_mask(particle->flags2, 9)) {\n'
+       '        c_rasterizer::get_device()->GetRenderState(D3DRS_CULLMODE, &cull_mode);\n'
+       '        c_rasterizer::get_device()->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);\n'
+       '    }\n\n'
+       '    s_gpu_variant_data *variant;\n'
+       '    if (flag_test_mask(particle->flags2, 15)) {\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    const bool cpu_particles = port_config_particles() == 2;\n'
+       '    if (cpu_particles && flag_test_mask(particle->flags2, 15))\n'
+       '        return;\n'
+       '#endif\n'
+       '    DWORD cull_mode;\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    const bool force_nocull = cpu_particles || flag_test_mask(particle->flags2, 9);\n'
+       '    if (force_nocull) {\n'
+       '#else\n'
+       '    if (flag_test_mask(particle->flags2, 9)) {\n'
+       '#endif\n'
+       '        c_rasterizer::get_device()->GetRenderState(D3DRS_CULLMODE, &cull_mode);\n'
+       '        c_rasterizer::get_device()->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);\n'
+       '    }\n\n'
+       '    s_gpu_variant_data *variant;\n'
+       '    if (flag_test_mask(particle->flags2, 15)) {\n'),
+      ('    if (flag_test_mask(particle->flags2, 9))\n'
+       '        c_rasterizer::get_device()->SetRenderState(D3DRS_CULLMODE, cull_mode);\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (force_nocull)\n'
+       '#else\n'
+       '    if (flag_test_mask(particle->flags2, 9))\n'
+       '#endif\n'
+       '        c_rasterizer::get_device()->SetRenderState(D3DRS_CULLMODE, cull_mode);\n'),
+      ('extern "C" unsigned long particle_block_queue_gpu_particle(\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       'struct s_cpu_particle_slot {\n'
+       '    float px, py, pz, vx, vy, vz;\n'
+       '    float ax, ay, az;\n'
+       '    float age, inv_life, rot, rot_vel, anim_frame, anim_rate;\n'
+       '    float corr1, rand_off;\n'
+       '    float cr, cg, cb, ca;\n'
+       '    unsigned short random_seed[8];\n'
+       '    unsigned char alive, just_spawned;\n'
+       '};\n'
+       'static s_cpu_particle_slot g_cpu_particles[7168];\n'
+       'static void *g_cpu_particles_storage = 0;\n'
+       'static inline float cpu_clampf(float v, float lo, float hi) { return !(v == v) ? lo : (v < lo ? lo : (v > hi ? hi : v)); }\n'
+       'static inline float cpu_finitef(float v, float def) { return (v == v && v > -1.0e12f && v < 1.0e12f) ? v : def; }\n'
+       'static inline void cpu_sincos(float a, float *s, float *c) {\n'
+       '    if (!(a == a) || a < -1.0e6f || a > 1.0e6f) { *s = 0.0f; *c = 1.0f; return; }\n'
+       '    const float k_pi = 3.14159265f, k_2pi = 6.28318530f;\n'
+       '    long long k = (long long)(a * 0.15915494309f);\n'
+       '    a -= k_2pi * (float)k;\n'
+       '    while (a > k_pi) a -= k_2pi;\n'
+       '    while (a < -k_pi) a += k_2pi;\n'
+       '    const float b = 1.27323954f, q = -0.40528473f;\n'
+       '    float y = b * a + q * a * (a < 0.0f ? -a : a);\n'
+       '    float sv = 0.225f * (y * (y < 0.0f ? -y : y) - y) + y;\n'
+       '    float a2 = a + 1.57079632f;\n'
+       '    if (a2 > k_pi) a2 -= k_2pi;\n'
+       '    float yc = b * a2 + q * a2 * (a2 < 0.0f ? -a2 : a2);\n'
+       '    float cv = 0.225f * (yc * (yc < 0.0f ? -yc : yc) - yc) + yc;\n'
+       '    *s = cpu_clampf(sv, -1.0f, 1.0f);\n'
+       '    *c = cpu_clampf(cv, -1.0f, 1.0f);\n'
+       '}\n'
+       'static inline unsigned short cpu_f32_to_f16(float f) {\n'
+       '    if (!(f == f)) return 0u;\n'
+       '    union { float f; unsigned int u; } x; x.f = f;\n'
+       '    unsigned int s = (x.u >> 16) & 0x8000u;\n'
+       '    int e = (int)((x.u >> 23) & 0xFFu) - 112;\n'
+       '    unsigned int m = x.u & 0x7FFFFFu;\n'
+       '    if (e <= 0) return (unsigned short)s;\n'
+       '    if (e >= 31) return (unsigned short)(s | 0x7BFFu);\n'
+       '    return (unsigned short)(s | ((unsigned int)e << 10) | (m >> 13));\n'
+       '}\n'
+       'static inline unsigned __int64 cpu_pack_half4(float a, float b, float c, float d) {\n'
+       '    return (unsigned __int64)cpu_f32_to_f16(a) |\n'
+       '           ((unsigned __int64)cpu_f32_to_f16(b) << 16) |\n'
+       '           ((unsigned __int64)cpu_f32_to_f16(c) << 32) |\n'
+       '           ((unsigned __int64)cpu_f32_to_f16(d) << 48);\n'
+       '}\n'
+       'static inline unsigned __int64 cpu_pack_ushort4n(float a, float b, float c, float d) {\n'
+       '    unsigned int u0 = (unsigned int)(cpu_clampf(a, 0.0f, 1.0f) * 65535.0f + 0.5f);\n'
+       '    unsigned int u1 = (unsigned int)(cpu_clampf(b, 0.0f, 1.0f) * 65535.0f + 0.5f);\n'
+       '    unsigned int u2 = (unsigned int)(cpu_clampf(c, 0.0f, 1.0f) * 65535.0f + 0.5f);\n'
+       '    unsigned int u3 = (unsigned int)(cpu_clampf(d, 0.0f, 1.0f) * 65535.0f + 0.5f);\n'
+       '    return (unsigned __int64)u0 | ((unsigned __int64)u1 << 16) |\n'
+       '           ((unsigned __int64)u2 << 32) | ((unsigned __int64)u3 << 48);\n'
+       '}\n'
+       'static inline unsigned int cpu_pack_rgba8(float r, float g, float b, float a) {\n'
+       '    unsigned int c0 = (unsigned int)(cpu_clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);\n'
+       '    unsigned int c1 = (unsigned int)(cpu_clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);\n'
+       '    unsigned int c2 = (unsigned int)(cpu_clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);\n'
+       '    unsigned int c3 = (unsigned int)(cpu_clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);\n'
+       '    return c0 | (c1 << 8) | (c2 << 16) | (c3 << 24);\n'
+       '}\n'
+       'static inline void cpu_write_dead_particle(unsigned long idx) {\n'
+       '    unsigned int stride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
+       '    if (stride == 0u) stride = 80u;\n'
+       '    float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };\n'
+       '    memcpy((unsigned char *)g_particle_gpu_vertex_buffer.address + idx * stride, zero, 16);\n'
+       '}\n'
+       'static void particle_cpu_frame_advance_all(float dt)\n'
+       '{\n'
+       '    if (g_particle_gpu_block_data == 0 || g_particle_gpu_block_data->first_unallocated <= 0 ||\n'
+       '        g_particle_gpu_vertex_buffer.address == 0)\n'
+       '        return;\n'
+       '    if (g_cpu_particles_storage != g_particle_gpu_vertex_buffer.address) {\n'
+       '        memset(g_cpu_particles, 0, sizeof(g_cpu_particles));\n'
+       '        g_cpu_particles_storage = g_particle_gpu_vertex_buffer.address;\n'
+       '    }\n'
+       '    const int budget = port_config_particle_budget();\n'
+       '    int total_live = 0;\n'
+       '    long max_dirty = -1;\n'
+       '    c_particle_state_list states;\n'
+       '    c_data_iterator<s_particle_emitter_gpu_block> iterator;\n'
+       '    iterator.begin(g_particle_gpu_block_data);\n'
+       '    while (iterator.next()) {\n'
+       '        s_particle_emitter_gpu_block *object = iterator.get_datum();\n'
+       '        if (object->block_index == -1)\n'
+       '            continue;\n'
+       '        c_particle_emitter *emitter = emitter_get(object->emitter_index);\n'
+       '        if (emitter == 0 || !flag_test_mask(emitter->m_flags, 3))\n'
+       '            continue;\n'
+       '        c_particle_system *system = system_get(object->source);\n'
+       '        if (system == 0)\n'
+       '            continue;\n'
+       '        const c_particle_system_definition *sys_def = get_system_definition(system);\n'
+       '        const c_particle_emitter_definition *emit_def = sys_def->get_emitter(object->unit_index);\n'
+       '        const c_particle_definition *part_def = TAG_GET(\'prt3\', const c_particle_definition, get_particle_definition_index(system));\n'
+       '        const bool skip_model = part_def->get_particle_is_particle_model();\n'
+       '        int blend_mode = 0;\n'
+       '        if (part_def->render_method.index != -1) {\n'
+       '            const c_render_method *rm = c_render_method::get(part_def->render_method.index);\n'
+       '            if (rm != 0 && rm->get_postprocess_definition() != 0)\n'
+       '                blend_mode = rm->get_postprocess_definition()->alpha_blend_mode;\n'
+       '        }\n'
+       '        const bool is_additive = (blend_mode >= 2 && blend_mode <= 5);\n'
+       '        states.set_null_particle();\n'
+       '        states.set_particle_system(system);\n'
+       '        states.set_particle_location(get_location(emitter));\n'
+       '        float gravity = 0.0f, drag = 1.0f;\n'
+       '        const c_particle_movement_definition *mov = emit_def->get_particle_movement();\n'
+       '        if (mov != 0 && (mov->m_flags & 1)) {\n'
+       '            const c_editable_property<c_particle_state_list> *p0 = mov->get_property_by_index(0, 0);\n'
+       '            gravity = g_physics_constants->gravity * (p0 ? p0->evaluate(&states) : 1.0f);\n'
+       '            const c_editable_property<c_particle_state_list> *p1 = mov->get_property_by_index(0, 1);\n'
+       '            if (p1) drag = p1->evaluate(&states);\n'
+       '        }\n'
+       '        const float drag_mul = (drag > 0.01f && drag < 0.999f) ? cpu_clampf(1.0f - (1.0f - drag) * dt * 30.0f, 0.1f, 1.0f) : 1.0f;\n'
+       '        long element_index = object->block_index;\n'
+       '        s_particle_block_element *element;\n'
+       '        while ((element = particle_block_element_try_get(element_index)) != 0) {\n'
+       '            const unsigned long row_start = (unsigned long)(((element->index + 1) << 4) - element->state);\n'
+       '            const unsigned long row_count = (unsigned long)element->state;\n'
+       '            float lifetime = element->value;\n'
+       '            if (lifetime < 0.0f) {\n'
+       '                for (unsigned long k = 0; k < row_count; k++) {\n'
+       '                    const unsigned long slot = row_start + k;\n'
+       '                    if (slot < 7168u) {\n'
+       '                        g_cpu_particles[slot].alive = 0;\n'
+       '                        cpu_write_dead_particle(slot);\n'
+       '                        if ((long)slot > max_dirty) max_dirty = (long)slot;\n'
+       '                    }\n'
+       '                }\n'
+       '                object->count -= element->state;\n'
+       '                if (element_index == object->block_index)\n'
+       '                    object->block_index = element->next_index;\n'
+       '                long next_index = element->next_index;\n'
+       '                particle_block_delete_element(element_index, false);\n'
+       '                element_index = next_index;\n'
+       '                continue;\n'
+       '            }\n'
+       '            element->value = lifetime - dt;\n'
+       '            if (!skip_model) {\n'
+       '                const bool is_fp = get_first_person(get_location(emitter));\n'
+       '                for (unsigned long k = 0; k < row_count; k++) {\n'
+       '                    const unsigned long slot = row_start + k;\n'
+       '                    if (slot >= 7168u) continue;\n'
+       '                    if ((long)slot > max_dirty) max_dirty = (long)slot;\n'
+       '                    s_cpu_particle_slot &s = g_cpu_particles[slot];\n'
+       '                    if (!s.alive) { cpu_write_dead_particle(slot); continue; }\n'
+       '                    if (s.just_spawned) {\n'
+       '                        s.just_spawned = 0;\n'
+       '                    } else {\n'
+       '                        s.age += dt * s.inv_life;\n'
+       '                        s.vx = (s.vx + s.ax * dt) * drag_mul;\n'
+       '                        s.vy = (s.vy + s.ay * dt) * drag_mul;\n'
+       '                        s.vz = (s.vz + (s.az - gravity) * dt) * drag_mul;\n'
+       '                        const float vmul = (is_fp && is_additive) ? 0.12f : 1.0f;\n'
+       '                        s.px += s.vx * dt * vmul; s.py += s.vy * dt * vmul; s.pz += s.vz * dt * vmul;\n'
+       '                        s.rot += s.rot_vel * dt;\n'
+       '                        s.anim_frame += s.anim_rate * dt;\n'
+       '                    }\n'
+       '                    if (s.age >= 1.0f || s.age < 0.0f) {\n'
+       '                        s.alive = 0; cpu_write_dead_particle(slot); continue;\n'
+       '                    }\n'
+       '                    total_live++;\n'
+       '                    c_particle tmp;\n'
+       '                    memset(&tmp, 0, sizeof(tmp));\n'
+       '                    tmp.m_age = s.age;\n'
+       '                    tmp.m_inverse_lifespan = s.inv_life;\n'
+       '                    tmp.m_correlation_1 = s.corr1;\n'
+       '                    tmp.m_random_offset = s.rand_off;\n'
+       '                    memcpy(tmp.m_random_seed, s.random_seed, sizeof(tmp.m_random_seed));\n'
+       '                    particle_state_list_set_particle(&states, &tmp);\n'
+       '                    float sz = emit_def->get_particle_size().evaluate(&states) * emit_def->get_particle_scale().evaluate(&states);\n'
+       '                    if (!(sz > 0.0005f)) { cpu_write_dead_particle(slot); continue; }\n'
+       '                    float inten = cpu_clampf(part_def->m_intensity.evaluate(&states), 0.1f, 6.0f);\n'
+       '                    const bool is_bright_fx = is_additive || is_fp || inten > 1.25f;\n'
+       '                    if (!is_bright_fx && total_live > budget && ((slot & 1u) != 0u || s.age > 0.65f)) {\n'
+       '                        cpu_write_dead_particle(slot); continue;\n'
+       '                    }\n'
+       '                    const float max_sz = is_bright_fx ? 2.2f : 1.5f;\n'
+       '                    if (sz > max_sz) sz = max_sz;\n'
+       '                    float asp = cpu_clampf(part_def->m_aspect_ratio.evaluate(&states), 0.15f, 4.0f);\n'
+       '                    float alp = cpu_clampf(part_def->m_alpha.evaluate(&states) * emit_def->get_particle_alpha().evaluate(&states), 0.0f, 1.0f);\n'
+       '                    if (alp <= 0.004f) { cpu_write_dead_particle(slot); continue; }\n'
+       '                    real_rgb_color c_base, c_tint;\n'
+       '                    part_def->m_color.evaluate_color(&states, &c_base);\n'
+       '                    emit_def->get_particle_tint().evaluate_color(&states, &c_tint);\n'
+       '                    float bp = cpu_clampf(emit_def->get_particle_alpha_black_point().evaluate(&states), 0.0f, 0.95f);\n'
+       '                    float r_ang = s.rot + emit_def->get_particle_rotation().evaluate(&states) * 6.2831853f;\n'
+       '                    float sr = 0.0f, cr = 1.0f;\n'
+       '                    cpu_sincos(r_ang, &sr, &cr);\n'
+       '                    float u0 = 0.0f, v0 = 0.0f, u1 = 0.9999f, v1 = 0.9999f;\n'
+       '                    if (part_def->m_sprite_count > 0 && part_def->m_frames_data != 0) {\n'
+       '                        float fe = part_def->m_frame_index.evaluate(&states) + s.anim_frame;\n'
+       '                        int fi = (int)fe;\n'
+       '                        if (fi < 0) fi = 0;\n'
+       '                        fi %= (int)part_def->m_sprite_count;\n'
+       '                        const float *fd = (const float *)part_def->m_frames_data + fi * 4;\n'
+       '                        if ((fd[2] > 1e-4f || fd[2] < -1e-4f) && (fd[3] > 1e-4f || fd[3] < -1e-4f)) {\n'
+       '                            u0 = cpu_clampf(fd[0], 0.0f, 0.9999f);\n'
+       '                            v0 = cpu_clampf(fd[1], 0.0f, 0.9999f);\n'
+       '                            u1 = cpu_clampf(fd[0] + fd[2], 0.0f, 0.9999f);\n'
+       '                            v1 = cpu_clampf(fd[1] + fd[3], 0.0f, 0.9999f);\n'
+       '                        }\n'
+       '                    }\n'
+       '                    unsigned int vstride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
+       '                    if (vstride == 0u) vstride = 80u;\n'
+       '                    unsigned char *dst = (unsigned char *)g_particle_gpu_vertex_buffer.address + slot * vstride;\n'
+       '                    float pos_sz[4] = { s.px, s.py, s.pz, sz * 0.5f };\n'
+       '                    unsigned __int64 v_vel = cpu_pack_half4(s.age, 0.0f, 0.0f, asp);\n'
+       '                    unsigned __int64 v_uv  = cpu_pack_ushort4n(u0, v0, u1, v1);\n'
+       '                    unsigned __int64 v_rot = cpu_pack_half4(cr, sr, inten, bp);\n'
+       '                    unsigned int v_col = cpu_pack_rgba8(c_base.red * c_tint.red * s.cr,\n'
+       '                        c_base.green * c_tint.green * s.cg, c_base.blue * c_tint.blue * s.cb, alp);\n'
+       '                    memcpy(dst + 0x00, pos_sz, 16);\n'
+       '                    memcpy(dst + 0x10, &v_vel, 8);\n'
+       '                    memcpy(dst + 0x28, &v_uv,  8);\n'
+       '                    memcpy(dst + 0x30, &v_rot, 8);\n'
+       '                    memcpy(dst + 0x44, &v_col, 4);\n'
+       '                }\n'
+       '            }\n'
+       '            element_index = element->next_index;\n'
+       '        }\n'
+       '    }\n'
+       '    if (max_dirty >= 0) {\n'
+       '        const unsigned int stride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
+       '        port_vk_particle_vb_dirty(g_particle_gpu_vertex_buffer.address, (unsigned int)(max_dirty + 1) * (stride ? stride : 80u));\n'
+       '    }\n'
+       '}\n'
+       '#endif\n'
+       'extern "C" unsigned long particle_block_queue_gpu_particle(\n'),
+      ('    g_particle_queue_alloc_success[allocation] = true;\n'
+       '    real_vector4d position;\n',
+       '    g_particle_queue_alloc_success[allocation] = true;\n'
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       '    if (port_config_particles() == 2) {\n'
+       '        if (g_cpu_particles_storage != g_particle_gpu_vertex_buffer.address) {\n'
+       '            memset(g_cpu_particles, 0, sizeof(g_cpu_particles));\n'
+       '            g_cpu_particles_storage = g_particle_gpu_vertex_buffer.address;\n'
+       '        }\n'
+       '        if (particle_address < 7168u) {\n'
+       '            s_cpu_particle_slot &s = g_cpu_particles[particle_address];\n'
+       '            const float px = particle->m_position.x, py = particle->m_position.y, pz = particle->m_position.z;\n'
+       '            if (!(px == px && py == py && pz == pz && px > -1.0e6f && px < 1.0e6f && py > -1.0e6f && py < 1.0e6f && pz > -1.0e6f && pz < 1.0e6f)) {\n'
+       '                s.alive = 0; cpu_write_dead_particle(particle_address); return particle_address;\n'
+       '            }\n'
+       '            s.px = px; s.py = py; s.pz = pz;\n'
+       '            s.vx = cpu_finitef(particle->m_velocity.i, 0.0f); s.vy = cpu_finitef(particle->m_velocity.j, 0.0f); s.vz = cpu_finitef(particle->m_velocity.k, 0.0f);\n'
+       '            s.ax = cpu_finitef(particle->m_property_values.m_self_acceleration.i, 0.0f);\n'
+       '            s.ay = cpu_finitef(particle->m_property_values.m_self_acceleration.j, 0.0f);\n'
+       '            s.az = cpu_finitef(particle->m_property_values.m_self_acceleration.k, 0.0f);\n'
+       '            s.age = cpu_clampf(particle->m_age, 0.0f, 0.999f);\n'
+       '            s.inv_life = temporary ? 1.0e10f : cpu_clampf(particle->m_inverse_lifespan, 0.01f, 1.0e6f);\n'
+       '            s.rot = cpu_finitef(particle->m_property_values.m_manual_rotation, 0.0f);\n'
+       '            s.rot_vel = cpu_finitef(particle->m_rotational_velocity, 0.0f);\n'
+       '            s.anim_frame = 0.0f;\n'
+       '            s.anim_rate = cpu_finitef(particle->m_property_values.m_animation_rate, 0.0f);\n'
+       '            s.corr1 = cpu_clampf(particle->m_correlation_1, 0.0f, 1.0f);\n'
+       '            s.rand_off = cpu_clampf(particle->m_random_offset, 0.0f, 1.0f);\n'
+       '            s.cr = cpu_clampf(particle->m_color.rgb.red, 0.0f, 4.0f); s.cg = cpu_clampf(particle->m_color.rgb.green, 0.0f, 4.0f);\n'
+       '            s.cb = cpu_clampf(particle->m_color.rgb.blue, 0.0f, 4.0f); s.ca = cpu_clampf(particle->m_color.alpha, 0.0f, 1.0f);\n'
+       '            memcpy(s.random_seed, particle->m_random_seed, sizeof(s.random_seed));\n'
+       '            s.alive = 1; s.just_spawned = 1;\n'
+       '        }\n'
+       '        return particle_address;\n'
+       '    }\n'
+       '#endif\n'
+       '    real_vector4d position;\n'))
 # - HALO3_OPTIONAL_RESOURCES=0: the resource cache never loads optional resource data (the pageable part: mostly the
 #   finest mip levels of large bitmaps, which the GLES backend's texture cap drops anyway), as when the map's buffer
 #   is too small for it: guest memory for the 1 GB handhelds.
@@ -2562,7 +3238,7 @@ patch('port/sdk/runtime/input_linux.c',
 for rel in ('include/physics/havok_tag_unpack_64.h', 'port/sdk/xam/guide.h',
             # (handheld experiments measured and dropped: single pass, no normal target, selective albedo pass)
             'tu/graphicslibxbox/render_objects.cpp', 'tu/graphicslibxbox/render_player_view.cpp',
-            'tu/graphicslibxbox/render_structure.cpp', 'tu/graphicslibxbox/render_method_submit.cpp',
+            'tu/graphicslibxbox/render_method_submit.cpp',
             'tu/graphicslibxbox/rasterizer_implicit_geometry.cpp'):
     write(rel, head(rel))
 stale = os.path.join(REPO, 'port/probe/probe_a64.sh')

@@ -6,6 +6,69 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-09: 360x360 locked 30 fps, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31
+
+| Native 720x720 Main Menu | Native 720x720 Campaign Lobby (zero strip repeat) | Live 720x720 In-Game Pause Menu |
+| --- | --- | --- |
+| ![Halo 3 Main Menu at exact 1:1 native 720x720 on RG CubeXX](screenshots/mainmenu-720x720-2026-12-09.png) | ![Halo 3 Campaign Lobby at 720x720 on RG CubeXX with seamless Master Chief and Arbiter](screenshots/lobby-720x720-2026-12-09.png) | ![Halo 3 live mid-combat Pause Menu snapped to native 720x720 on RG CubeXX](screenshots/pause-720x720-2026-12-09.png) |
+
+| Valhalla 360x360, 30.0 fps: live CPU-simulated AR muzzle flash | Valhalla 360x360: bullet impact sparks, muzzle flash & energy mist | Sierra 117 360x360, 30.0 fps: bump maps, specular AR & god-rays |
+| --- | --- | --- |
+| ![Halo 3 Valhalla on RG CubeXX Mali-G31 with live AR muzzle flash at 30 fps](screenshots/valhalla-muzzle-flash-360x360-2026-12-09.png) | ![Halo 3 Valhalla on RG CubeXX Mali-G31 with live bullet impact sparks and muzzle flash](screenshots/valhalla-sparks-360x360-2026-12-09.png) | ![Halo 3 Sierra 117 deep jungle at 360x360 30 fps on RG CubeXX](screenshots/jungle-360x360-2026-12-09.png) |
+
+Live handheld playtesting highlighted four big gaps: unreadable menu typography at 320x320, a 4× vertically repeating
+helmet silhouette in Campaign/Theater Lobbies, RAM exhaustion on Menu → Sierra 117 transitions (`780 MB RSS / 39 MB free
+/ 74 skipped shaders`), and missing weapon muzzle flashes / combat particles with compute shaders disabled. We tackled
+every one of them and pushed moving-combat fidelity up to **360x360** (exact 2× integer scale on the RG CubeXX's
+720×720 screen, `+26.6%` sharper than 320x320) at locked 30 fps:
+
+- **Halo CE-style CPU particle simulator (`HALO3_PARTICLES=2`, zero compute shaders, live on Mali-G31):**
+  Because the Xbox 360's `particle_update` (7,497 lines) and `particle_spawn` (1,722 lines) memexport compute shaders
+  overflow a 1 GB handheld's Mali shader compiler, we wrote a lightweight native Cortex-A53 CPU particle simulator
+  (`particle_cpu_frame_advance_all` in `tu/graphicslibxbox/particle_block.cpp`) that evaluates Bungie's particle tags
+  (position, velocity, gravity/drag, lifetime, animated sprite-sheet UV rects, rotation, HDR color/alpha, budget cap)
+  and feeds Bungie's real particle textures & blend states through a 55-line GLES billboard vertex shader
+  (`handheld_particle_vs_main` in `src/gles_backend.cpp`).
+  - **The Mali-G31 256 KB TBO smoking gun:** Particles worked immediately on desktop `llvmpipe` GLES yet rendered
+    invisibly on Mali-G31. Tracing `publish_stream()` + `xe_stream()` exposed why: `g_particle_gpu_vertex_buffer` has
+    `D3DCOMMON_D3DCREATED`, so `stream.key` was `0`, falling through to the **17.5 MB upload ring buffer**. Desktop
+    llvmpipe allows multi-megabyte texture buffers, while Mali-G31 caps `GL_MAX_TEXTURE_BUFFER_SIZE` at `65,536`
+    `R32UI` texels (`262,144` bytes) — returning zero (`half_size == 0`) for every particle fetch past byte 262,144!
+  - Moving `g_particle_vb_data` into a dedicated per-frame `<= 256 KB` persistently mapped upload buffer
+    (`g_particle_gpu_buf[GPU_FRAMES_MAX]`) before `if (stream.key != 0)` and capping the GPU row pool at 200 rows
+    (`3,200` slots = `256,000 B < 262,144 B`) restored live Halo 3 Assault Rifle muzzle flashes, bullet impact sparks,
+    gunsmoke, and Valhalla man-cannon energy mist on Mali-G31 at **locked 30.0 fps** with negligible CPU/GPU cost.
+- **Dynamic exact 1:1 native `720x720` menus & pause screens (`HALO3_UI_RES_SCALE=menu`):**
+  Steady-state Mali-G31 ablation proved that keeping 2× UI scaling enabled during 3D gameplay cost **`+9 ms/frame`**
+  (4× fullscreen tone-mapping & bloom composite into `_surface_display`). Instead, `HALO3_UI_RES_SCALE=menu` watches
+  `window_game_is_ui_shell()` and active UI screens (`screen->should_render(0)`), automatically rendering the Main Menu,
+  Campaign/MP/Forge/Theater Lobbies, and even the in-game Pause/Settings menu at **exact 1:1 native `720x720`** (every
+  menu pixel matches one physical LCD pixel!), then dropping cleanly to `1×` (`360x360`) 6 frames after returning to
+  gameplay.
+- **4× repeating Campaign Lobby helmet, menu strip seams & metallic specular fix (`HALO3_GLSL_ROWS=2`):**
+  `xe_scan_glsl_rows()` in `vulkan_device.cpp` wasn't uploading `xe_c_ps[108]` (the 4-strip EDRAM tile origin) or
+  `xe_c_vs[4]` (camera view vector `Vdir = -xe_c_vs[4].xyz`) for handheld lighting shaders. Uploading both rows
+  eliminated the repeating lobby helmet and horizontal strip seams completely and restored real metallic specular and
+  Fresnel rim highlights on weapons, armor, and vehicles.
+- **Upgraded water, smooth non-popping foliage & Menu → Level RAM safety:**
+  Upgraded `handheld_water_vs_main` / `handheld_water_fs_main` with dual-wave animated normals, scene refraction,
+  Fresnel sky reflections, and sun specular sparkle; smoothed decorator and instanced foliage fade (`render_structure.cpp`,
+  `visibility_collection_structure.cpp`) with a cubic Hermite ramp and widened fade range; enabled single-pass UI shell
+  promotion on GLES; and dropped Menu → Campaign Lobby → Sierra 117 RAM from `780 MB RSS / 39 MB free / 74 skipped
+  shaders` down to **`528 MB RSS / 374 MB free / 0 skipped shaders`** via `HALO3_EVICT_IDLE_FRAMES=300` and
+  `HALO3_GLES_TEXTURE_MAX=auto256`.
+
+**Measured on RG CubeXX (360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live Mali-G31 CPU particles, moving & combat scripts, 0 skipped draws):**
+
+| Scene & action (real Mali-G31 moving + combat) | Steady-state FPS | Window median | Window p99 | Peak RSS | GPU images / buffers | Draws issued (skipped) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Main Menu / Lobbies / Pause Menu (native `720x720`)** | **30.0** | **33.3 ms** | — | 528 MB (Menu→S117) | — | 385,969 (**0**) |
+| **Sierra 117 (`010_jungle`, walking, AR bursts, grenade, panning)** | **29.8–30.0** | **33.28–33.40 ms** | **35.87–36.89 ms** | **637 MB** | 47.0 / 42.9 MB | 330,964 (**0**) |
+| **Valhalla (`riverworld`, running, AR bursts, 2 grenades, river pan)** | **29.9–30.2** | **32.96–33.46 ms** | **37.00–38.73 ms** | **594 MB** | 45.3 / 39.2 MB | 160,333 (**0**) |
+| **The Covenant (`100_citadel`, moving & firing on beach/ocean)** | **26.2–28.8** | **33.54–34.08 ms** | 55.6–98.7 ms | **683 MB** | 49.7 / 38.2 MB | 60,051 (**0**) |
+
+---
+
 ## 2026-12-07 (evening): Live playtest fixes, native 1:1 HUD/FOV, and bump-mapped L1-SH handheld lighting
 
 | Sierra 117, 320x320 1:1 High-Fidelity (bump + L1 SH + god-rays) | The Covenant, 320x320 1:1 High-Fidelity, 30.0 fps | Main Menu, 320x320 1:1, 30.0 fps |

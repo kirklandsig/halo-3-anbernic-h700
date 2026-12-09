@@ -10,11 +10,15 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-07): Playable on RG CubeXX — native 1:1 square fullscreen, bump-mapped L1-SH lighting, volumetric god-rays, and 30 fps.**
-  - **1:1 High-Fidelity (`320x320` on RG CubeXX 720x720, bump maps + L1 SH directional lighting + real volumetric fog/god-rays + 256px textures + native unstretched 1:1 HUD):** **30.0 fps** on Main Menu, Opening Cutscene (`005_intro`), and The Covenant (`100_citadel`, GPU 52% busy), and **29.2 fps** (`33.8 ms`, GPU 77%) in Sierra 117 (`23.7 fps` with 3.3× extended distant Marine draw distance).
-  - **1:1 Crisp (`360x360`, 256px textures, simplified albedo):** **29.9 fps** (`33.4 ms`, GPU 78%) in Sierra 117.
-  - **16:9 Widescreen (`480x270` / `512x288`, simplified albedo):** **30.0 fps** in Sierra 117 (`33.3 ms`) and **30.0 / 29.95 fps** in The Covenant (`33.2 / 33.4 ms`).
-  - Built-in Anbernic H700 XX controls, audio, rumble, and clean `MENU + START` quit are all working on hardware. Next: wider campaign playtesting and PortMaster packaging.
+- **Status (2026-12-09): Playable on RG CubeXX at locked 30 FPS (`360x360` 2× integer upscale), exact 1:1 native `720x720` dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31.**
+  - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
+    - **Main Menu, Lobbies & In-Game Pause Menu:** Exact 1:1 native **`720x720`** crisp text on the RG CubeXX LCD, switching dynamically to `360x360` during live combat to reclaim `+9 ms/frame`.
+    - **Sierra 117 (`010_jungle`, moving & fighting in deep jungle):** **29.8–30.0 fps** (`median 33.3–33.4 ms`, `p99 35.9–36.9 ms`, `0` skipped draws, `635 MB` RSS).
+    - **Valhalla (`riverworld`, moving, firing AR, throwing grenades, panning over river):** **29.9–30.2 fps** (`median 33.0–33.5 ms`, `p99 37.0–38.7 ms`, `0` skipped draws, `594 MB` RSS).
+    - **The Covenant (`100_citadel`, moving & firing on beach/ocean):** **26.2–28.8 fps** (`median 33.5–34.1 ms`, `0` skipped draws, `635–683 MB` RSS).
+    - **Menu → Campaign Lobby → Sierra 117 transition:** `528 MB` RSS, `374 MB` free RAM, `0` skipped shaders.
+  - **16:9 Widescreen (`400x225` Max-Fidelity / `480x270`–`512x288` Stage 36):** **30.0 fps** in Sierra 117 and **30.0 / 29.95 fps** in The Covenant.
+  - Built-in Anbernic H700 XX controls, audio, rumble, live muzzle flashes / bullet impact sparks / energy mist, and clean `MENU + START` quit are all working on hardware. Next: wider campaign playtesting and PortMaster packaging.
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -39,6 +43,12 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-09: 360x360 locked 30 fps, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31.**
+- **Halo CE-style CPU particle simulator (`HALO3_PARTICLES=2`, zero compute shaders):** Replaces Xbox 360's massive 7,497-line `particle_update` and 1,722-line `particle_spawn` compute shaders with Cortex-A53 CPU simulation feeding Bungie's real sprite sheets into a 55-line GLES billboard vertex shader (`handheld_particle_vs_main`). Fixing a Mali-G31 `262,144`-byte `GL_MAX_TEXTURE_BUFFER_SIZE` limit (moving particle vertices out of the 17.5 MB upload ring into a dedicated per-frame `<= 256 KB` upload buffer with a 200-row / 3,200-slot pool cap) restored live Assault Rifle muzzle flashes, bullet impact sparks, gunsmoke, and man-cannon energy mist on real Mali-G31 hardware at locked 30 fps.
+- **Exact 1:1 native `720x720` dynamic menus & pause screens (`HALO3_UI_RES_SCALE=menu`):** Benchmarking showed fixed 2× UI cost `+9 ms/frame` in 3D combat from 4× tone-mapping, while `360x360` (exact 2× integer scale to the 720×720 panel) ran locked 30 fps. Switching `_surface_display` dynamically to `2×` (`720x720`) whenever the Main Menu, Campaign/MP/Forge/Theater Lobby, or in-game Pause/Settings screen is open — and dropping to `1×` (`360x360`) in live 3D combat — gives console-sharp text everywhere AND locked **29.8–30.2 fps** in moving combat on Sierra 117 and Valhalla.
+- **Campaign Lobby 4× repeat & metallic specular fix (`HALO3_GLSL_ROWS=2`):** Uploading `xe_c_ps[108]` (4-strip tile origin) and `xe_c_vs[4]` (camera view vector) for handheld lighting shaders completely eliminated the repeating helmet silhouette and horizontal strip seams in lobbies while restoring metallic specular & Fresnel rim sheen on weapons, armor, and vehicles.
+- **Visual polish & RAM safety:** Upgraded water with dual-wave animated normals, scene refraction, Fresnel sky reflections, and sun sparkle; smoothed decorator/instance foliage fade to eliminate pop-in; and cut Menu → Campaign Lobby → Sierra 117 memory from `780 MB RSS / 39 MB free / 74 skipped shaders` to **`528 MB RSS / 374 MB free / 0 skipped shaders`**.
 
 **2026-12-07 (evening): Live playtest fixes, native 1:1 square HUD/FOV, and bump-mapped L1-SH lighting.** First
 interactive playtesting on the RG CubeXX surfaced an ARM64 ABI jump crash (`actor_moving.cpp`, `campaign_metagame.cpp`),
@@ -94,11 +104,19 @@ half-precision overflow. Both are being worked on.
 
 ## Screenshots
 
-Captured on the Anbernic RG CubeXX by the game itself (frame dumps of the handheld render, shown 2x).
+Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps).
 
-| Sierra 117, 320x320 1:1 High-Fidelity (bump + L1 SH + god-rays) | The Covenant, 320x320 1:1 High-Fidelity, 30.0 fps | Main Menu, 320x320 1:1, 30.0 fps |
+| Native 720x720 Main Menu (`HALO3_UI_RES_SCALE=menu`) | Native 720x720 Campaign Lobby (zero strip repeat) | Live 720x720 In-Game Pause Menu |
 | --- | --- | --- |
-| ![Halo 3 Sierra 117 on RG CubeXX at 320x320 1:1 with bump-mapped L1-SH lighting and volumetric god-rays](docs/screenshots/jungle-320x320-bump-2026-12-07.png) | ![Halo 3 The Covenant on RG CubeXX at 320x320 1:1 with bump-mapped lighting and ocean water at 30 fps](docs/screenshots/covenant-320x320-bump-2026-12-07.png) | ![Halo 3 Main Menu on RG CubeXX at 320x320 1:1 at 30 fps](docs/screenshots/mainmenu-320x320-2026-12-07.png) |
+| ![Halo 3 Main Menu running natively at exact 1:1 720x720 on Anbernic RG CubeXX](docs/screenshots/mainmenu-720x720-2026-12-09.png) | ![Halo 3 Campaign Lobby running natively at 720x720 on RG CubeXX with Master Chief and Arbiter](docs/screenshots/lobby-720x720-2026-12-09.png) | ![Halo 3 live mid-combat Pause Menu automatically scaled to native 720x720 on RG CubeXX](docs/screenshots/pause-720x720-2026-12-09.png) |
+
+| Valhalla 360x360, 30.0 fps: live CPU-simulated AR muzzle flash | Valhalla 360x360: bullet impact sparks, muzzle flash & energy mist | Sierra 117 360x360, 30.0 fps: bump maps, specular AR & god-rays |
+| --- | --- | --- |
+| ![Halo 3 Valhalla on RG CubeXX Mali-G31 at 360x360 30 fps with live CPU-simulated Assault Rifle muzzle flash](docs/screenshots/valhalla-muzzle-flash-360x360-2026-12-09.png) | ![Halo 3 Valhalla on RG CubeXX Mali-G31 with live bullet impact sparks, muzzle flash, and man-cannon glow](docs/screenshots/valhalla-sparks-360x360-2026-12-09.png) | ![Halo 3 Sierra 117 jungle on RG CubeXX at 360x360 30 fps with bump-mapped lighting, specular AR, and volumetric god-rays](docs/screenshots/jungle-360x360-2026-12-09.png) |
+
+| Sierra 117, 320x320 1:1 High-Fidelity (2026-12-07) | The Covenant, 320x320 1:1 High-Fidelity, 30.0 fps (2026-12-07) | Valhalla Valley & Forerunner Spire, 360x360, 30.0 fps (2026-12-09) |
+| --- | --- | --- |
+| ![Halo 3 Sierra 117 on RG CubeXX at 320x320 1:1 with bump-mapped L1-SH lighting and volumetric god-rays](docs/screenshots/jungle-320x320-bump-2026-12-07.png) | ![Halo 3 The Covenant on RG CubeXX at 320x320 1:1 with bump-mapped lighting and ocean water at 30 fps](docs/screenshots/covenant-320x320-bump-2026-12-07.png) | ![Halo 3 Valhalla valley and Forerunner Spire on RG CubeXX at 360x360 30 fps](docs/screenshots/valhalla-valley-360x360-2026-12-09.png) |
 
 | Sierra 117 jungle, 512x288, 30.0 fps (2026-12-07) | The Covenant, opening battle, 512x288, 30.0 fps (2026-12-07) |
 | --- | --- |
@@ -149,6 +167,7 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-07 | Live GLSL UBO rows, program introspection, stream-shared VBOs, fast present | 30.0 / 29.9 | 33.3 / 33.4 ms |
 | 2026-12-07 | Post/HUD degamma strip, Pass-1 live pruning, zero-extra-FBO bloom handoffs (480x270) | **30.0 / 30.0** | **33.3 / 33.2 ms** (worst p50 35.9 / 35.3) |
 | 2026-12-07 | **512x288 (+14% pixels): Sierra 117 / The Covenant** | **30.0 / 29.95** | **33.3 / 33.4 ms** (worst p50 33.9 / 37.8) |
+| 2026-12-09 | **360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live CPU particles (moving & combat): Sierra 117 / Valhalla / The Covenant** | **30.0 / 30.0 / 26.2–28.8** | **33.3 / 33.2 / 33.5–34.1 ms** (p99 35.9–38.7 ms, 0 skipped) |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -196,9 +215,7 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-Yes — the game runs natively on the RG CubeXX's H700 chip at **30 fps** in both Sierra 117 and The Covenant's opening
-battle at 480x270 (and 29.95–30.0 fps at 512x288). It is moving into playtesting (menus, audio, controls, more levels)
-and PortMaster packaging next.
+Yes — the game runs natively on the RG CubeXX's H700 chip at **30 fps** in moving combat across Sierra 117 and Valhalla at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.

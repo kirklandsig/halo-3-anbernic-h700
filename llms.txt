@@ -17,12 +17,15 @@
 - Distribution plan: a PortMaster-format zip for Knulli, muOS, ROCKNIX and other H700 firmware, as for the Halo CE
   port (https://github.com/kirklandsig/halo-ce-anbernic-rg35xx).
 
-## Frame rate (RG CubeXX, last updated 2026-12-07 evening)
+## Frame rate (RG CubeXX, last updated 2026-12-09)
 
-- **1:1 High-Fidelity (`320x320` on RG CubeXX 720x720, bump-mapped terrain + L1 SH directional lighting + real volumetric fog/god-rays + 256px textures + native unstretched 1:1 HUD):** **30.0 fps** on Main Menu, Opening Cutscene (`005_intro`), and The Covenant (`100_citadel`, GPU 52% active), and **29.2 fps** (`33.8 ms`, GPU 77%) in Sierra 117 (`23.7 fps` with 3.3x extended Marine draw distance).
-- **1:1 Crisp (`360x360`, 256px textures, simplified albedo):** **29.9 fps** (`33.4 ms`, GPU 78%) in Sierra 117.
+- **1:1 30 FPS Max-Fidelity (`360x360` 2x integer scale in 3D + dynamic exact 1:1 native `720x720` Main Menu/Lobbies/Pause Menu via `HALO3_UI_RES_SCALE=menu` + Halo CE-style CPU particles `HALO3_PARTICLES=2` + bump maps, L1 SH & metallic specular/Fresnel rim + animated refracted water + smooth foliage fade + volumetric god-rays + `SHADOW_RES=256`):**
+  - **Sierra 117 (`010_jungle`, moving & combat):** **29.8–30.0 fps** (`median 33.3–33.4 ms`, `p99 35.9–36.9 ms`, 0 skipped draws).
+  - **Valhalla (`riverworld`, moving, AR firing, grenades, river):** **29.9–30.2 fps** (`median 33.0–33.5 ms`, 0 skipped draws).
+  - **The Covenant (`100_citadel`, moving & combat):** **26.2–28.8 fps** (`median 33.5–34.1 ms`, 0 skipped draws).
+  - **Main Menu, Lobbies & In-Game Pause Menu:** exact 1:1 native **`720x720`** crisp UI; Menu → Sierra 117 transition keeps `374 MB` free RAM and `0` skipped shaders.
 - **16:9 Widescreen (`480x270` / `512x288`, simplified albedo):** **30.0 fps** in Sierra 117 (`33.3 ms`) and **30.0 / 29.95 fps** in The Covenant (`33.2 / 33.4 ms`).
-- Up from 0.6 fps on the first day of tuning and 12.0 fps with Halo 3's original lighting. Built-in Anbernic H700 XX controls, audio, rumble, and `MENU + START` clean quit are working on hardware; next: wider campaign playtesting and PortMaster packaging.
+- Up from 0.6 fps on the first day of tuning and 12.0 fps with Halo 3's original lighting. Built-in Anbernic H700 XX controls, audio, rumble, CPU-simulated muzzle flashes & impact sparks (zero compute shaders), and `MENU + START` clean quit are working on hardware; next: wider campaign playtesting and PortMaster packaging.
 
 ## Documentation
 
