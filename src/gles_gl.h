@@ -123,10 +123,13 @@ typedef void (*GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severi
 #define GL_UNSIGNED_INT 0x1405
 #define GL_FLOAT 0x1406
 #define GL_HALF_FLOAT 0x140B
+#define GL_HALF_FLOAT_OES 0x8D61
 #define GL_UNSIGNED_SHORT_4_4_4_4 0x8033
 #define GL_UNSIGNED_SHORT_5_5_5_1 0x8034
 #define GL_UNSIGNED_SHORT_5_6_5 0x8363
 #define GL_UNSIGNED_INT_2_10_10_10_REV 0x8368
+#define GL_UNSIGNED_INT_10F_11F_11F_REV 0x8C3B
+#define GL_UNSIGNED_INT_5_9_9_9_REV 0x8C3E
 #define GL_UNSIGNED_INT_24_8 0x84FA
 #define GL_FLOAT_32_UNSIGNED_INT_24_8_REV 0x8DAD
 #define GL_DEPTH_COMPONENT 0x1902
@@ -135,6 +138,7 @@ typedef void (*GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severi
 #define GL_RGB 0x1907
 #define GL_RGBA 0x1908
 #define GL_LUMINANCE 0x1909
+#define GL_LUMINANCE_ALPHA 0x190A
 #define GL_RG 0x8227
 #define GL_RED_INTEGER 0x8D94
 #define GL_RG_INTEGER 0x8228
@@ -318,6 +322,9 @@ typedef void (*GLDEBUGPROC)(GLenum source, GLenum type, GLuint id, GLenum severi
 #define GL_UNPACK_ALIGNMENT 0x0CF5
 #define GL_UNPACK_ROW_LENGTH 0x0CF2
 #define GL_UNPACK_IMAGE_HEIGHT 0x806E
+#define GL_UNPACK_SKIP_ROWS 0x0CF3
+#define GL_UNPACK_SKIP_PIXELS 0x0CF4
+#define GL_UNPACK_SKIP_IMAGES 0x806D
 #define GL_PACK_ROW_LENGTH 0x0D02
 #define GL_ALL_BARRIER_BITS 0xFFFFFFFF
 #define GL_DEBUG_OUTPUT 0x92E0
@@ -520,6 +527,26 @@ struct s_gles_funcs {
 };
 #undef GLES_DECL
 extern struct s_gles_funcs g_gl;
+
+// HALO3_GLES_THREAD (default on, 0: off; gles_gl.cpp): one thread's GL calls (the recording thread's) go to a queue that a GL thread of
+// their own runs, so the driver's CPU work overlaps the recording. g_gl's entries become stubs; g_gl_direct keeps the
+// driver's. Other threads keep calling the driver directly.
+extern struct s_gles_funcs g_gl_direct;
+bool gles_thread_enable(bool timing);    // installs the stubs (before any thread defers); false when it cannot
+                                         // (timing: HALO3_GLES_THREAD_TIMING, the GL thread's time per function)
+bool gles_thread_deferred(void);         // this thread's calls are queued
+bool gles_thread_defer_this_thread(void); // from now on (one thread only; its context must be current nowhere)
+void gles_thread_drain(void);            // returns when every call queued so far has run (any thread)
+void gles_thread_set_waiter(void);       // the deferred thread made a context of its own current: fence waits use it
+// fn(context) with the GL context current, its GL calls direct: on the deferred thread, run by the GL thread (one wait
+// for a sequence of calls with results); elsewhere, here.
+void gles_thread_call(void (*fn)(void *), void *context);
+// fn(copy of `bytes` of args): on the deferred thread, queued for the GL thread (no wait: fn reports what goes wrong
+// itself); elsewhere, here on args.
+void gles_thread_post(void (*fn)(void *), const void *args, uint32_t bytes);
+// gles_thread_call(f) for a lambda
+template <typename F> void gles_thread_run(F &f) { gles_thread_call([](void *p) { (*(F *)p)(); }, &f); }
+void gles_thread_report(char *text, size_t size); // the calls since the last report, one line
 
 #ifdef __cplusplus
 extern "C" {

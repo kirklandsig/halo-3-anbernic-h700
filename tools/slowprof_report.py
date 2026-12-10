@@ -11,6 +11,7 @@ swap f+1. CPU per sample = the sampling period (SLOWPROF_US, 1 ms by default; --
 import argparse
 import bisect
 import collections
+import functools
 import os
 import struct
 import subprocess
@@ -153,6 +154,7 @@ if addresses and load_base is not None and os.path.exists(args.binary):
         names[a] = out[2 * i] if 2 * i < len(out) else '?'
 
 
+@functools.lru_cache(maxsize=None)  # (a few thousand distinct addresses, millions of lookups)
 def name(a):
     if in_game(a):
         n = names.get(a, '?')

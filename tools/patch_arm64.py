@@ -723,6 +723,7 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '// A resolve into memory the CPU reads (s_texture_entry::cpu_read): the rectangle also goes into the entry'),
       ('    const uint32_t size = w * h * bytes;\n',
        '    const uint32_t size = w * h * bytes;\n'
+
        '    if (readback_lag() && entry->readback_serial != 0 && entry->readback_serial != g_frame_serial) {\n'
        '        // the last readback becomes the older one (its buffer stays as it is); the new copy takes the older buffer\n'
        '        s_gpu_buffer *const buffer = entry->readback_older;\n'
@@ -1000,6 +1001,21 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '        on = v != 0 && v[0] == \'1\';\n'
        '    }\n'
        '    return on != 0;\n}\n\n'
+       '// the handheld lighting\'s extra inputs (gles_backend.cpp handheld_main): 1 HALO3_GLES_HANDHELD_PROBE (the\n'
+       '// probe in c_ps[1..4]), 2 HALO3_GLES_HANDHELD_ENV (the first cubemap)\n'
+       'static uint32_t glsl_handheld_extras()\n{\n    static int bits = -1;\n    if (bits < 0) {\n'
+       '        const char *probe = getenv("HALO3_GLES_HANDHELD_PROBE");\n'
+       '        const char *env = getenv("HALO3_GLES_HANDHELD_ENV");\n'
+       '        bits = (probe != 0 && atof(probe) > 0.0 ? 1 : 0) | (env != 0 && atof(env) > 0.0 ? 2 : 0);\n'
+       '    }\n'
+       '    return (uint32_t)bits;\n}\n\n'
+       '// HALO3_GLES_HANDHELD_KEEP_ENV=1 (gles_backend.cpp keeps_own_lighting): env-mapped probe-lit objects keep their\n'
+       '// own lighting shader, so their rows and textures are the module\'s own\n'
+       'static bool glsl_handheld_keep_env()\n{\n    static int on = -1;\n    if (on < 0) {\n'
+       '        const char *v = getenv("HALO3_GLES_HANDHELD_KEEP_ENV");\n'
+       '        on = v != 0 && v[0] == \'1\';\n'
+       '    }\n'
+       '    return on != 0;\n}\n\n'
        'static bool glsl_fast_vspec()\n{\n    static int on = -1;\n    if (on < 0) {\n'
        '        const char *vs = getenv("HALO3_GLES_VERTEX_SPEC");\n'
        '        const char *fb = getenv("HALO3_GLES_FAST_BINDS");\n'
@@ -1064,6 +1080,10 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '        }\n'
        '        const uint8_t seq = ++source->bloom_ho_seq;\n'
        '        gles_bloom = (seq == 1u) || (source->width <= 16u ? seq == 3u : seq == 4u);\n'
+       '        // HALO3_GLES_BLOOM_EVERY: on a frame without the bloom nothing was drawn into its targets: no swap, the\n'
+       '        // textures keep the last drawn images (the exposure\'s 1x1 ones run each frame)\n'
+       '        if (gles_bloom_frozen(source->width, source->height))\n'
+       '            return true;\n'
        '    }\n'
        '    const bool gles_bsource = gles_ho >= 2 &&\n'
        '                              (source->host_format == k_gpu_format_b8g8r8a8_unorm ||\n'
@@ -1237,6 +1257,10 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '                ok = (xe_glsl_has_before(code, main_at, p1) || xe_glsl_has_before(code, main_at, p2)) &&\n'
        '                     strstr(main_at, dim) != 0;\n'
        '            }\n'
+       '            if (ok && lm == 0u && glsl_handheld_keep_env() && xe_glsl_has_before(code, main_at, "samplerCube xe_tf") &&\n'
+       '                strstr(code, "xe_c_ps[1].") != 0 && strstr(code, "xe_c_ps[2].") != 0 && strstr(code, "xe_c_ps[3].") != 0 &&\n'
+       '                strstr(code, "xe_c_ps[4].") != 0 && strstr(code, "xe_c_ps[10].") != 0)\n'
+       '                ok = false; // (its own lighting shader: gles_backend.cpp keeps_own_lighting)\n'
        '            if (ok) {\n'
        '                // Matches gles_backend.cpp handheld_main(): reads c_vs[4,7,233..238], c_ps[0,108], b[1], tf10 (+tf11/+lm)\n'
        '                xe_rows_add(&rows[k_xe_block_float_vs], k_xe_block_float_vs, 4u * 16u, 16u);\n'
@@ -1253,7 +1277,22 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '                    xe_rows_add(&rows[k_xe_block_fetch], k_xe_block_fetch, (48u + lm) * 16u, 16u);\n'
        '                    xe_rows_add(&rows[k_xe_block_fetch], k_xe_block_fetch, ((6u * lm + 5u) / 4u) * 16u, 16u);\n'
        '                }\n'
-       '                if (out_hh_fetch) *out_hh_fetch = (1u << 10) | (want_tf11 ? (1u << 11) : 0u) | (lm != 0u ? (1u << lm) : 0u);\n'
+       '                uint32_t extra_fetch = 0u;\n'
+       '                if (lm == 0u) {\n'
+       '                    // XE_HANDHELD_PROBE (gles_backend.cpp sh_constants): the probe\'s L0 and L1 in c_ps[1..4]\n'
+       '                    if ((glsl_handheld_extras() & 1u) != 0 && strstr(code, "xe_c_ps[1].") != 0 &&\n'
+       '                        strstr(code, "xe_c_ps[4].") != 0 && strstr(code, "xe_c_ps[10].") != 0)\n'
+       '                        xe_rows_add(&rows[k_xe_block_float_ps], k_xe_block_float_ps, 16u, 4u * 16u);\n'
+       '                    // XE_HANDHELD_ENV (gles_backend.cpp env_cube): the first cubemap, its derived fetch row\n'
+       '                    const char *cube = want_tf11 && (glsl_handheld_extras() & 2u) != 0 ?\n'
+       '                                       strstr(code, "samplerCube xe_tf") : 0;\n'
+       '                    const unsigned long f = cube != 0 && cube < main_at ? strtoul(cube + 17, 0, 10) : 32ul;\n'
+       '                    if (f < 32ul) {\n'
+       '                        xe_rows_add(&rows[k_xe_block_fetch], k_xe_block_fetch, (48u + (uint32_t)f) * 16u, 16u);\n'
+       '                        extra_fetch = 1u << f;\n'
+       '                    }\n'
+       '                }\n'
+       '                if (out_hh_fetch) *out_hh_fetch = (1u << 10) | (want_tf11 ? (1u << 11) : 0u) | (lm != 0u ? (1u << lm) : 0u) | extra_fetch;\n'
        '                return;\n'
        '            }\n'
        '        }\n'
@@ -2311,7 +2350,86 @@ patch('tu/blamlibxbox/game_state_xenon.cpp',
 # MS-style __asm in the halt spin (clang has no MS inline assembly for ARM).
 for rel in ('tu/blamlibxbox/main.cpp',):
     patch(rel, ('        for (;;)\n            __asm nop;\n',
-                '        for (;;)\n#ifdef PORT_ARM64\n            __asm__ volatile("nop");\n#else\n            __asm nop;\n#endif\n'))
+                '        for (;;)\n#ifdef PORT_ARM64\n            __asm__ volatile("nop");\n#else\n            __asm nop;\n#endif\n'),
+          # HALO3_TICK_STATS=1 (diagnostic): what a game tick (game_update_ticks) costs and what the rest of the main
+          # loop does, every ~3 s on stderr.
+          ('// @address 0x1a8ed8 ?main_loop_body@@YAXXZ\nvoid main_loop_body()\n{\n',
+           '''#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_write_error(const char *text);
+static struct {
+    int enabled; // -1: not read yet
+    LONGLONG frequency, window_start, update, body;
+    long loops, ticks, updates;
+} g_tick_stats = {-1};
+
+static LONGLONG tick_stats_now()
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+static long tick_stats_us(LONGLONG counts, long divisor)
+{
+    return divisor > 0 ? (long)(counts * 1000000 / g_tick_stats.frequency / divisor) : 0;
+}
+
+#endif
+
+// @address 0x1a8ed8 ?main_loop_body@@YAXXZ
+void main_loop_body()
+{
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_tick_stats.enabled < 0) {
+        const char *value = getenv("HALO3_TICK_STATS");
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        g_tick_stats.frequency = frequency.QuadPart;
+        g_tick_stats.window_start = tick_stats_now();
+        g_tick_stats.enabled = value != 0 && value[0] == '1';
+    }
+    const LONGLONG tick_stats_body = g_tick_stats.enabled ? tick_stats_now() : 0;
+#endif
+'''),
+          ('            game_update_ticks(game_ticks_elapsed, &game_seconds_elapsed);\n',
+           '''#if !defined(_XBOX) || defined(__clang__)
+            const LONGLONG tick_stats_update = g_tick_stats.enabled ? tick_stats_now() : 0;
+#endif
+            game_update_ticks(game_ticks_elapsed, &game_seconds_elapsed);
+#if !defined(_XBOX) || defined(__clang__)
+            if (g_tick_stats.enabled) {
+                g_tick_stats.update += tick_stats_now() - tick_stats_update;
+                g_tick_stats.ticks += game_ticks_elapsed;
+                g_tick_stats.updates++;
+            }
+#endif
+'''),
+          ('    main_demand_update();\n    main_exception_handle_crash();\n}\n',
+           '''    main_demand_update();
+    main_exception_handle_crash();
+#if !defined(_XBOX) || defined(__clang__)
+    if (g_tick_stats.enabled) {
+        const LONGLONG now = tick_stats_now();
+        g_tick_stats.body += now - tick_stats_body;
+        g_tick_stats.loops++;
+        if (now - g_tick_stats.window_start >= 3 * g_tick_stats.frequency) {
+            char text[200]; // (csnzprintf: the game's formatter; integers only)
+            csnzprintf(text, sizeof(text),
+                       "main: %ld loops, %ld ticks in %ld updates; %ld us a tick in game_update_ticks, "
+                       "%ld us a loop in main_loop_body, %ld us a loop in all\\n",
+                       g_tick_stats.loops, g_tick_stats.ticks, g_tick_stats.updates,
+                       tick_stats_us(g_tick_stats.update, g_tick_stats.ticks),
+                       tick_stats_us(g_tick_stats.body, g_tick_stats.loops),
+                       tick_stats_us(now - g_tick_stats.window_start, g_tick_stats.loops));
+            port_write_error(text);
+            g_tick_stats.window_start = now;
+            g_tick_stats.update = g_tick_stats.body = 0;
+            g_tick_stats.loops = g_tick_stats.ticks = g_tick_stats.updates = 0;
+        }
+    }
+#endif
+}
+'''))
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Link tool: AArch64 stubs (stubgen elf64a).
@@ -2359,6 +2477,7 @@ patch('port/sdk/d3d/gpu_backend.h',
        '   next draw, each its ring address and its CPU source; the GLES backend reads the source (the ring is uncached) */\n'
        'extern const void *g_gles_block_ring[2], *g_gles_block_cpu[2];\n'
        'extern uint32_t g_gles_vf_gen;\n'
+       'bool gles_bloom_frozen(uint32_t width, uint32_t height); /* gles_backend.cpp: HALO3_GLES_BLOOM_EVERY */\n'
        'typedef struct s_gles_albedo_live {\n'
        '    uint32_t valid, tf_mask;\n'
        '    uint64_t ps_rows[4], vs_rows[4], fetch_rows[2], bool_rows;\n'
@@ -2520,6 +2639,15 @@ patch('port/sdk/runtime/port_config.c',
        '// flash; 1: as authored, the flash reaching out of the barrel)\n'
        'HANDHELD_SETTING(float, port_config_fp_particle_speed,\n'
        '                 (float)handheld_value("HALO3_FP_PARTICLE_SPEED", 100, 0, 100, decimal_of) / 100.0f)\n'
+       '// HALO3_PARTICLE_LOG=1: each particle definition the CPU simulation meets, logged once (billboard style, flags,\n'
+       '// center offset, motion blur scales: what the handheld billboard shader has to honour)\n'
+       'HANDHELD_SETTING(int, port_config_particle_log, (int)handheld_value("HALO3_PARTICLE_LOG", 0, 0, 1, handheld_flag_of))\n'
+       '// HALO3_PARTICLE_STREAK=0..400: how much of its travel this frame a parallel-to-direction sprite streaks back\n'
+       '// over in the CPU simulation (percent; 100: all, the GPU path\'s motion blur)\n'
+       'HANDHELD_SETTING(float, port_config_particle_streak,\n'
+       '                 (float)handheld_value("HALO3_PARTICLE_STREAK", 100, 0, 400, decimal_of) / 100.0f)\n'
+       '// HALO3_CONTRAILS=0: no contrails spawned (diagnostics: what the CPU particle path, which has none, lacks)\n'
+       'HANDHELD_SETTING(int, port_config_contrails, (int)handheld_value("HALO3_CONTRAILS", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(int, port_config_optional_resources,\n'
        '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
@@ -2875,16 +3003,20 @@ patch('include/effects/particle_emitter_definitions.h',
 patch('tu/graphicslibxbox/contrail_gpu.cpp',
       ('void c_contrail_gpu::spawn_all()\n{\n    particle_block_queue_system &frames = g_particle_block_queue_system;\n',
        '#if !defined(_XBOX) || defined(__clang__)\n'
-       'extern "C" int __cdecl port_config_particles(void);\n#endif\n'
+       'extern "C" int __cdecl port_config_particles(void);\n'
+       'extern "C" int __cdecl port_config_contrails(void);\n#endif\n'
        'void c_contrail_gpu::spawn_all()\n{\n    particle_block_queue_system &frames = g_particle_block_queue_system;\n'
        '#if !defined(_XBOX) || defined(__clang__)\n'
-       '    if (port_config_particles() == 2) { frames.next->count = 0; frames.current->count = 0; return; }\n#endif\n'))
+       '    if (port_config_particles() == 2 || port_config_contrails() == 0) { frames.next->count = 0; frames.current->count = 0; return; }\n#endif\n'))
 patch('tu/graphicslibxbox/particle_block.cpp',
       ('extern "C" void particle_block_frame_advance_all(float dt)\n{\n',
        '#if !defined(_XBOX) || defined(__clang__)\n'
        'extern "C" int __cdecl port_config_particles(void);\n'
        'extern "C" int __cdecl port_config_particle_budget(void);\n'
        'extern "C" float __cdecl port_config_fp_particle_speed(void);\n'
+       'extern "C" int __cdecl port_config_particle_log(void);\n'
+       'extern "C" float __cdecl port_config_particle_streak(void);\n'
+       'extern "C" void port_write_error(const char *text);\n'
        'extern "C" void __cdecl port_vk_particle_vb_dirty(const void *vb_data, unsigned int bytes);\n'
        'static void particle_cpu_frame_advance_all(float dt);\n'
        '#endif\n'
@@ -3017,6 +3149,10 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '    }\n'
        '    const int budget = port_config_particle_budget();\n'
        '    const float fp_speed = port_config_fp_particle_speed();\n'
+       '    const float streak = port_config_particle_streak();\n'
+       '    const bool log_definitions = port_config_particle_log() != 0;\n'
+       '    unsigned int stride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
+       '    if (stride == 0u) stride = 80u;\n'
        '    int total_live = 0;\n'
        '    long max_dirty = -1;\n'
        '    c_particle_state_list states;\n'
@@ -3034,8 +3170,15 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '            continue;\n'
        '        const c_particle_system_definition *sys_def = get_system_definition(system);\n'
        '        const c_particle_emitter_definition *emit_def = sys_def->get_emitter(object->unit_index);\n'
-       '        const c_particle_definition *part_def = TAG_GET(\'prt3\', const c_particle_definition, get_particle_definition_index(system));\n'
+       '        const long definition_index = get_particle_definition_index(system);\n'
+       '        const c_particle_definition *part_def = TAG_GET(\'prt3\', const c_particle_definition, definition_index);\n'
        '        const bool skip_model = part_def->get_particle_is_particle_model();\n'
+       '        // (the billboard VS: the definition\'s billboard style, its \'count\' field, word 15, and center offset, half2\n'
+       '        // word 14; parallel to direction (2): long streaks)\n'
+       '        const float v_style = (float)part_def->count;\n'
+       '        const bool directional = part_def->count == 2;\n'
+       '        const unsigned int v_center =\n'
+       '            (unsigned int)cpu_pack_half4(part_def->m_center_offset.x, part_def->m_center_offset.y, 0.0f, 0.0f);\n'
        '        int blend_mode = 0;\n'
        '        if (part_def->render_method.index != -1) {\n'
        '            const c_render_method *rm = c_render_method::get(part_def->render_method.index);\n'
@@ -3087,6 +3230,7 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                    if ((long)slot > max_dirty) max_dirty = (long)slot;\n'
        '                    s_cpu_particle_slot &s = g_cpu_particles[slot];\n'
        '                    if (!s.alive) { cpu_write_dead_particle(slot); continue; }\n'
+       '                    float travel[3] = { 0.0f, 0.0f, 0.0f }; // (this frame\'s, in the particle space)\n'
        '                    if (s.just_spawned) {\n'
        '                        s.just_spawned = 0;\n'
        '                    } else {\n'
@@ -3095,7 +3239,8 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                        s.vy = (s.vy + s.ay * dt) * drag_mul;\n'
        '                        s.vz = (s.vz + (s.az - gravity) * dt) * drag_mul;\n'
        '                        const float vmul = (is_fp && is_additive) ? fp_speed : 1.0f;\n'
-       '                        s.px += s.vx * dt * vmul; s.py += s.vy * dt * vmul; s.pz += s.vz * dt * vmul;\n'
+       '                        travel[0] = s.vx * dt * vmul; travel[1] = s.vy * dt * vmul; travel[2] = s.vz * dt * vmul;\n'
+       '                        s.px += travel[0]; s.py += travel[1]; s.pz += travel[2];\n'
        '                        s.rot += s.rot_vel * dt;\n'
        '                        s.anim_frame += s.anim_rate * dt;\n'
        '                    }\n'
@@ -3120,7 +3265,30 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                    }\n'
        '                    const float max_sz = is_bright_fx ? 2.2f : 1.5f;\n'
        '                    if (sz > max_sz) sz = max_sz;\n'
-       '                    float asp = cpu_clampf(part_def->m_aspect_ratio.evaluate(&states), 0.15f, 4.0f);\n'
+       '                    const float aspect = part_def->m_aspect_ratio.evaluate(&states);\n'
+       '                    const float asp = directional ? cpu_clampf(aspect, 0.05f, 16.0f) : cpu_clampf(aspect, 0.15f, 4.0f);\n'
+       '                    if (log_definitions) {\n'
+       '                        static long s_logged[256];\n'
+       '                        static long s_logged_count = 0;\n'
+       '                        bool seen = false;\n'
+       '                        for (long i = 0; i < s_logged_count; i++)\n'
+       '                            seen = seen || s_logged[i] == definition_index;\n'
+       '                        if (!seen && s_logged_count < 256) {\n'
+       '                            s_logged[s_logged_count++] = definition_index;\n'
+       '                            char text[320]; // (csnzprintf: integers only; x1000 for the reals)\n'
+       '                            csnzprintf(text, sizeof(text), "particles: definition %lx first person %ld model %ld style %ld "\n'
+       '                                "flags %lx %lx %lx blend %ld center %ld %ld curvature %ld angle fade %ld %ld motion blur %ld %ld %ld size %ld aspect %ld speed %ld\\n",\n'
+       '                                (long)definition_index, (long)is_fp, (long)skip_model,\n'
+       '                                (long)part_def->count, (long)part_def->flags, (long)part_def->flags2, (long)part_def->flags3,\n'
+       '                                (long)blend_mode, (long)(part_def->m_center_offset.x * 1000.0f),\n'
+       '                                (long)(part_def->m_center_offset.y * 1000.0f), (long)(part_def->scalar * 1000.0f),\n'
+       '                                (long)(part_def->angle * 1000.0f), (long)(part_def->near_fade * 1000.0f),\n'
+       '                                (long)(part_def->forward_scale * 1000.0f), (long)(part_def->up_scale * 1000.0f),\n'
+       '                                (long)(part_def->depth_scale * 1000.0f), (long)(sz * 1000.0f), (long)(asp * 1000.0f),\n'
+       '                            (long)(sqrtf(s.vx * s.vx + s.vy * s.vy + s.vz * s.vz) * 1000.0f));\n'
+       '                            port_write_error(text);\n'
+       '                        }\n'
+       '                    }\n'
        '                    float alp = cpu_clampf(part_def->m_alpha.evaluate(&states) * emit_def->get_particle_alpha().evaluate(&states), 0.0f, 1.0f);\n'
        '                    if (alp <= 0.004f) { cpu_write_dead_particle(slot); continue; }\n'
        '                    real_rgb_color c_base, c_tint;\n'
@@ -3144,9 +3312,7 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                            v1 = cpu_clampf(fd[1] + fd[3], 0.0f, 0.9999f);\n'
        '                        }\n'
        '                    }\n'
-       '                    unsigned int vstride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
-       '                    if (vstride == 0u) vstride = 80u;\n'
-       '                    unsigned char *dst = (unsigned char *)g_particle_gpu_vertex_buffer.address + slot * vstride;\n'
+       '                    unsigned char *dst = (unsigned char *)g_particle_gpu_vertex_buffer.address + slot * stride;\n'
        '                    float pos_sz[4] = { s.px, s.py, s.pz, sz * 0.5f };\n'
        '                    unsigned __int64 v_vel = cpu_pack_half4(s.age, 0.0f, 0.0f, asp);\n'
        '                    unsigned __int64 v_uv  = cpu_pack_ushort4n(u0, v0, u1, v1);\n'
@@ -3158,15 +3324,18 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                    memcpy(dst + 0x28, &v_uv,  8);\n'
        '                    memcpy(dst + 0x30, &v_rot, 8);\n'
        '                    memcpy(dst + 0x44, &v_col, 4);\n'
+       '                    // (the billboard VS: this frame\'s travel, words 6..8)\n'
+       '                    travel[0] *= streak; travel[1] *= streak; travel[2] *= streak;\n'
+       '                    memcpy(dst + 0x18, travel, 12);\n'
+       '                    memcpy(dst + 0x38, &v_center, 4);\n'
+       '                    memcpy(dst + 0x3C, &v_style, 4);\n'
        '                }\n'
        '            }\n'
        '            element_index = element->next_index;\n'
        '        }\n'
        '    }\n'
-       '    if (max_dirty >= 0) {\n'
-       '        const unsigned int stride = (unsigned int)g_particle_gpu_vertex_buffer.get_vertex_stride();\n'
-       '        port_vk_particle_vb_dirty(g_particle_gpu_vertex_buffer.address, (unsigned int)(max_dirty + 1) * (stride ? stride : 80u));\n'
-       '    }\n'
+       '    if (max_dirty >= 0)\n'
+       '        port_vk_particle_vb_dirty(g_particle_gpu_vertex_buffer.address, (unsigned int)(max_dirty + 1) * stride);\n'
        '}\n'
        '#endif\n'
        'extern "C" unsigned long particle_block_queue_gpu_particle(\n'),
@@ -3235,10 +3404,71 @@ patch('tu/blamlibxbox/campaign_metagame.cpp',
 #   reports sticks on ABS_Z/RX/RY/RZ (no ABS_X/Y) and sequential buttons 304..316 (BTN_C=306 West, BTN_WEST=308 L1,
 #   BTN_Z=309 R1, BTN_TL/TR Select/Start, BTN_TL2/TR2 Menu/L3, BTN_SELECT/START/MODE L2/R2/R3). Map them to physical
 #   Xbox 360 positions automatically while leaving standard gamepads untouched.
+# The XMA decoder's FFT (the IMDCT's, 32..256 points) with NEON: four butterflies at once in the stages of 4 or more
+# (twiddles of each stage copied contiguous at build time), multiply and add as the scalar code (no fused
+# multiply-add), so the output is the same bit for bit. H700 combat: fft_inverse was 5.6 ms of the audio thread a frame.
+patch('port/sdk/audio/xma_decoder.c',
+      ('#include <stdint.h>\n', '#include <stdint.h>\n#if defined(__aarch64__) || defined(_M_ARM64)\n#include <arm_neon.h>\n#endif\n'),
+      ('    uint16_t bit_reverse[1024 / 4];\n} mdct_table;',
+       '    uint16_t bit_reverse[1024 / 4];\n'
+       '    float stage_re[1024 / 4], stage_im[1024 / 4]; // the FFT stage of half h: its twiddles at [h, 2 h)\n'
+       '} mdct_table;'),
+      ('''        m->twiddle_im[k] = (float)xma_sin(angle);
+    }
+''', '''        m->twiddle_im[k] = (float)xma_sin(angle);
+    }
+    for (int half = 1; half < n4; half <<= 1)
+        for (int k = 0; k < half; k++) {
+            m->stage_re[half + k] = m->twiddle_re[k * (n4 / (2 * half))];
+            m->stage_im[half + k] = m->twiddle_im[k * (n4 / (2 * half))];
+        }
+'''),
+      ('''        int half = size >> 1, stride = n / size;
+        for (int start = 0; start < n; start += size) {''', '''        int half = size >> 1, stride = n / size;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        if (half >= 4) {
+            const float *wre = m->stage_re + half, *wim = m->stage_im + half;
+            for (int start = 0; start < n; start += size) {
+                float *za = z + 2 * start, *zb = za + 2 * half;
+                for (int k = 0; k < half; k += 4) {
+                    float32x4x2_t a = vld2q_f32(za + 2 * k), b = vld2q_f32(zb + 2 * k);
+                    float32x4_t wr = vld1q_f32(wre + k), wi = vld1q_f32(wim + k);
+                    float32x4_t br = vsubq_f32(vmulq_f32(b.val[0], wr), vmulq_f32(b.val[1], wi));
+                    float32x4_t bi = vaddq_f32(vmulq_f32(b.val[0], wi), vmulq_f32(b.val[1], wr));
+                    float32x4x2_t sum = {{vaddq_f32(a.val[0], br), vaddq_f32(a.val[1], bi)}};
+                    float32x4x2_t difference = {{vsubq_f32(a.val[0], br), vsubq_f32(a.val[1], bi)}};
+                    vst2q_f32(za + 2 * k, sum);
+                    vst2q_f32(zb + 2 * k, difference);
+                }
+            }
+            continue;
+        }
+#endif
+        for (int start = 0; start < n; start += size) {'''))
+
+# The audio threads' priority (the engine's, and the ALSA drain thread's when the sink is not exact): HALO3_AUDIO_NICE
+# (default 0, as the game's threads; the port boosted them to -10).
+# On the H700 the engine takes ~75% of a core in combat next to the game and GL recording threads (~95% each), and a
+# boosted engine preempts them whenever the four cores are busy: hunt autopilot, 200 s Citadel combat, mean frame
+# 56.5/56.9 ms at nice 0 vs 63.3/58.5 at -10 (59.7 at +5), no ALSA underruns in any ("audio: ALSA underrun" lines).
+patch('port/sdk/audio/audio_linux.c',
+      ('''    if (setpriority(PRIO_PROCESS, 0, -10) != 0) {''', '''    const char *nice_text = getenv("HALO3_AUDIO_NICE");
+    const int nice_value = nice_text != 0 ? atoi(nice_text) : 0;
+    if (setpriority(PRIO_PROCESS, 0, nice_value) != 0) {'''),
+      ('''        if (n < 0) {
+            if (g_alsa.pcm_recover(g_alsa.pcm, (int)n, 1) < 0)''', '''        if (n < 0) {
+            static unsigned underruns;
+            if (n == -EPIPE && ++underruns <= 200) {
+                char text[64];
+                snprintf(text, sizeof(text), "audio: ALSA underrun %u\\n", underruns);
+                port_write_error(text);
+            }
+            if (g_alsa.pcm_recover(g_alsa.pcm, (int)n, 1) < 0)'''))
 # The XAudio engine's frame no longer holds the API lock across every voice (H700 combat profile: the main thread
 # waited ~3.6 ms a frame for it while the engine thread decoded and mixed): a game thread waiting for the lock gets it
 # between two voices (api_window); a voice released meanwhile is freed after the frame.
 patch('port/sdk/audio/xaudio_engine.cpp',
+      ('#include "xma_decoder.h"\n', '#include "xma_decoder.h"\n#include <stdarg.h>\n#include <stdio.h>\n'),
       ('float g_output[k_frame_samples * k_master_channels];\n',
        'float g_output[k_frame_samples * k_master_channels];\n'
        '// The game threads waiting for the API lock (enter_api_lock), which process_frame lets in between voices\n'
@@ -3250,11 +3480,242 @@ patch('port/sdk/audio/xaudio_engine.cpp',
        's_voice **g_frame_voices;\n'
        'DWORD g_frame_capacity;\n'),
       ('struct s_api_lock {\n    s_api_lock() { ensure_initialized(); EnterCriticalSection(&g_api_lock); }\n',
-       'void enter_api_lock()\n{\n'
-       '    InterlockedIncrement(&g_api_waiting);\n'
-       '    EnterCriticalSection(&g_api_lock);\n'
-       '    InterlockedDecrement(&g_api_waiting);\n}\n\n'
+       '''// HALO3_AUDIO_LOCK_STATS=1: every ~3 s, the API lock's takes and waits by the code that took it (the return
+// address into the XAudio API function, as an offset from enter_api_lock: llvm-addr2line on the unstripped build at
+// enter_api_lock's address + offset), "audio lock:" lines.
+struct s_lock_site {
+    uintptr_t at;
+    DWORD calls, waits;   // waits: takes that waited over 20 us
+    LONGLONG wait_ticks;
+};
+s_lock_site g_lock_sites[64];
+bool g_lock_stats; // (read with the engine's other flags in ensure_initialized)
+LARGE_INTEGER g_lock_stats_start, g_lock_stats_frequency;
+
+LONGLONG lock_stats_now()
+{
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+void enter_api_lock()
+{
+    LONGLONG waited = 0;
+    if (!TryEnterCriticalSection(&g_api_lock)) {
+        // blocked: counted, so the engine's frame lets go between voices (api_window)
+        const LONGLONG t0 = g_lock_stats ? lock_stats_now() : 0;
+        InterlockedIncrement(&g_api_waiting);
+        EnterCriticalSection(&g_api_lock);
+        InterlockedDecrement(&g_api_waiting);
+        if (g_lock_stats)
+            waited = lock_stats_now() - t0;
+    }
+    if (g_lock_stats) { // (the table is the lock's)
+        const uintptr_t at = (uintptr_t)__builtin_return_address(0);
+        for (DWORD i = 0; i < 64; i++) {
+            s_lock_site &site = g_lock_sites[(at / 4u + i) % 64u];
+            if (site.at != at && site.at != 0)
+                continue;
+            site.at = at;
+            site.calls++;
+            site.wait_ticks += waited;
+            if (waited * 50000 > g_lock_stats_frequency.QuadPart)
+                site.waits++;
+            break;
+        }
+    }
+}
+
+// (vsprintf: the port's, for the game's calling convention; sprintf would be the host's)
+void lock_stats_log(const char *format, ...)
+{
+    char line[200];
+    va_list arguments;
+    va_start(arguments, format);
+    vsprintf(line, format, arguments);
+    va_end(arguments);
+    port_audio_log(line);
+}
+
+// (engine thread, under the API lock)
+void lock_stats_report()
+{
+    if (!g_lock_stats)
+        return;
+    const LARGE_INTEGER frequency = g_lock_stats_frequency;
+    LARGE_INTEGER now;
+    now.QuadPart = lock_stats_now();
+    if (g_lock_stats_start.QuadPart == 0)
+        g_lock_stats_start = now;
+    const double seconds = (double)(now.QuadPart - g_lock_stats_start.QuadPart) / (double)frequency.QuadPart;
+    if (seconds < 3.0)
+        return;
+    for (int shown = 0; shown < 8; shown++) {
+        s_lock_site *top = 0;
+        for (DWORD i = 0; i < 64; i++)
+            if (g_lock_sites[i].calls != 0 && (top == 0 || g_lock_sites[i].wait_ticks > top->wait_ticks))
+                top = &g_lock_sites[i];
+        if (top == 0)
+            break;
+        const uintptr_t base = (uintptr_t)&enter_api_lock;
+        lock_stats_log("audio lock: enter_api_lock %s 0x%llx: %.0f takes/s, %.0f waited/s, %.2f ms/s waiting\\n",
+                       top->at >= base ? "+" : "-",
+                       (unsigned long long)(top->at >= base ? top->at - base : base - top->at), top->calls / seconds,
+                       top->waits / seconds, 1000.0 * (double)top->wait_ticks / (double)frequency.QuadPart / seconds);
+        top->calls = 0; // (shown: out of the next pick)
+    }
+    memset(g_lock_sites, 0, sizeof(g_lock_sites));
+    g_lock_stats_start = now;
+}
+
+'''
        'struct s_api_lock {\n    s_api_lock() { ensure_initialized(); enter_api_lock(); }\n'),
+      ('        g_trace = port_audio_getenv("HALO3_AUDIO_TRACE", trace, sizeof(trace)) && trace[0] == \'1\';\n',
+       '        g_trace = port_audio_getenv("HALO3_AUDIO_TRACE", trace, sizeof(trace)) && trace[0] == \'1\';\n'
+       '        g_lock_stats = port_audio_getenv("HALO3_AUDIO_LOCK_STATS", trace, sizeof(trace)) && trace[0] == \'1\';\n'
+       '        QueryPerformanceFrequency(&g_lock_stats_frequency);\n'),
+      ('        EnterCriticalSection(&g_api_lock);\n        process_frame();\n        LeaveCriticalSection(&g_api_lock);\n',
+       '        EnterCriticalSection(&g_api_lock);\n        process_frame();\n        lock_stats_report();\n'
+       '        LeaveCriticalSection(&g_api_lock);\n'),
+      # render_source's cubic interpolation in vectors of four for mono and stereo voices (H700 combat: 6.7 ms of the audio
+      # thread a frame): four output samples at a time, positions, indices and fractions computed as the scalar loop
+      # does, then its arithmetic lane by lane without fused multiply-add, so the output is the same bit for bit.
+      ('''// Under the API lock: one frame of a started source voice into voice->mix, resampled to 48 kHz.
+void render_source(''', '''#if defined(PORT_ARM64)
+// Four floats at any alignment in a vector register (the game's flags build without compiler headers, so the
+// compiler's vector extension rather than arm_neon.h).
+typedef float v4f __attribute__((vector_size(16), aligned(4)));
+
+// render_source's interpolation for one or two channels, four output samples at a time (a float operand applies to
+// every lane). Returns the position after the frame.
+double cubic_frame_vector(s_voice *voice, double position, double step, DWORD need, float volume_from, float volume_to,
+                          float fade)
+{
+    const DWORD channels = voice->channels;
+    const float *const fifo = voice->fifo; // (locals: the stores through v4f would reload the voice's fields)
+    float *const mix = voice->mix;
+    // / 256 as * (1 / 256): exact for a power of two, as the scalar division
+    const float per_frame = 1.0f / (float)k_frame_samples, change = volume_to - volume_from;
+    v4f index = {0.0f, 1.0f, 2.0f, 3.0f}; // (each lane's j: small integers, exact)
+    for (DWORD j = 0; j < k_frame_samples; j += 4, index += 4.0f) {
+        v4f t;
+        const float *x[4];
+        for (DWORD l = 0; l < 4; l++, position += step) {
+            DWORD i = (DWORD)position;
+            if (i + 2 >= need)
+                i = need - 3;
+            t[l] = (float)(position - (double)i);
+            x[l] = fifo + (i - 1) * channels;
+        }
+        v4f gain = volume_from + change * (index + 1.0f) * per_frame;
+        if (!(fade < 0.0f))
+            gain = gain * (fade * (1.0f - index * per_frame));
+        // per output sample, its four input frames (of each channel)
+        v4f rows[2][4];
+        for (int l = 0; l < 4; l++) {
+            const v4f low = *(const v4f *)x[l];
+            if (channels == 1) {
+                rows[0][l] = low;
+            } else {
+                const v4f high = *(const v4f *)(x[l] + 4);
+                rows[0][l] = __builtin_shufflevector(low, high, 0, 2, 4, 6);
+                rows[1][l] = __builtin_shufflevector(low, high, 1, 3, 5, 7);
+            }
+        }
+        for (DWORD c = 0; c < channels; c++) {
+            // transposed: per input frame, the four output samples
+            const v4f *r = rows[c];
+            const v4f t01 = __builtin_shufflevector(r[0], r[1], 0, 4, 1, 5), t23 = __builtin_shufflevector(r[2], r[3], 0, 4, 1, 5);
+            const v4f u01 = __builtin_shufflevector(r[0], r[1], 2, 6, 3, 7), u23 = __builtin_shufflevector(r[2], r[3], 2, 6, 3, 7);
+            const v4f xm1 = __builtin_shufflevector(t01, t23, 0, 1, 4, 5), x0 = __builtin_shufflevector(t01, t23, 2, 3, 6, 7);
+            const v4f x1 = __builtin_shufflevector(u01, u23, 0, 1, 4, 5), x2 = __builtin_shufflevector(u01, u23, 2, 3, 6, 7);
+            // the scalar loop's expressions, lane by lane
+            const v4f c1 = 0.5f * (x1 - xm1);
+            const v4f c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
+            const v4f c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
+            *(v4f *)(mix + c * k_frame_samples + j) = (((c3 * t + c2) * t + c1) * t + x0) * gain;
+        }
+    }
+    return position;
+}
+#endif
+
+// Under the API lock: one frame of a started source voice into voice->mix, resampled to 48 kHz.
+void render_source('''),
+      ('''    float volume_from = voice->applied_volume, volume_to = voice->volume;
+    for (DWORD j = 0; j < k_frame_samples; j++, position += step) {''', '''    float volume_from = voice->applied_volume, volume_to = voice->volume;
+#if defined(PORT_ARM64)
+    if (channels <= 2)
+        position = cubic_frame_vector(voice, position, step, need, volume_from, volume_to, fade);
+    else
+#endif
+    for (DWORD j = 0; j < k_frame_samples; j++, position += step) {'''),
+      # The hot per-voice calls without the API lock (HALO3_AUDIO_LOCK_STATS, H700 combat: SetVolume, SetPitch,
+      # GetPitch, GetVoiceState and SetVoiceOutputVolume, ~1400 calls a second each, waited ~165 ms a second for the
+      # lock the engine holds while it mixes): each reads or writes a voice's own values, which the engine reads once
+      # a voice a frame (a change lands a frame sooner or later); a voice is only freed after the game released it.
+      ('''    s_api_lock lock;
+    s_voice *voice = source_of(pVoice);
+    if (voice == 0)
+        return E_INVALIDARG;
+    BYTE state = voice->state;
+    if (voice->packet_count < voice->max_packets)
+''', '''    s_voice *voice = source_of(pVoice); // (no API lock: a voice's own values)
+    if (voice == 0)
+        return E_INVALIDARG;
+    BYTE state = __atomic_load_n(&voice->state, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&voice->packet_count, __ATOMIC_RELAXED) < voice->max_packets)
+'''),
+      ('''    s_api_lock lock;
+    s_voice *voice = voice_of(pVoice);
+    if (voice == 0)
+        return E_INVALIDARG;
+    voice->start_hold_frames = 0;
+    for (DWORD i = 0; i < pVolume->EntryCount; i++) {''', '''    s_voice *voice = voice_of(pVoice); // (no API lock: a voice's own values)
+    if (voice == 0)
+        return E_INVALIDARG;
+    __atomic_store_n(&voice->start_hold_frames, (BYTE)0, __ATOMIC_RELAXED);
+    for (DWORD i = 0; i < pVolume->EntryCount; i++) {'''),
+      ('''            if (volume.EntryIndex < route.count)
+                route.entries[volume.EntryIndex].volume = volume.Volume;''', '''            float value = volume.Volume;
+            if (volume.EntryIndex < route.count)
+                __atomic_store(&route.entries[volume.EntryIndex].volume, &value, __ATOMIC_RELAXED);'''),
+      ('''    s_api_lock lock;
+    s_voice *voice = source_of(pVoice);
+    if (voice == 0 || pPitch == 0)
+        return E_INVALIDARG;
+    *pPitch = voice->pitch;''', '''    s_voice *voice = source_of(pVoice); // (no API lock: a voice's own values)
+    if (voice == 0 || pPitch == 0)
+        return E_INVALIDARG;
+    __atomic_load(&voice->pitch, pPitch, __ATOMIC_RELAXED);'''),
+      ('''    s_api_lock lock;
+    s_voice *voice = source_of(pVoice);
+    if (voice == 0)
+        return E_INVALIDARG;
+    XAUDIOPITCH clamped = Pitch > voice->max_pitch ? voice->max_pitch : Pitch;
+    if (voice->pitch != clamped) {
+        voice->pitch = clamped;
+        voice->pitch_scale = pow(2.0, (double)clamped);
+    }''', '''    s_voice *voice = source_of(pVoice); // (no API lock: a voice's own values)
+    if (voice == 0)
+        return E_INVALIDARG;
+    XAUDIOPITCH clamped = Pitch > voice->max_pitch ? voice->max_pitch : Pitch;
+    XAUDIOPITCH current;
+    __atomic_load(&voice->pitch, &current, __ATOMIC_RELAXED);
+    if (current != clamped) {
+        double scale = pow(2.0, (double)clamped);
+        __atomic_store(&voice->pitch_scale, &scale, __ATOMIC_RELAXED);
+        __atomic_store(&voice->pitch, &clamped, __ATOMIC_RELAXED);
+    }'''),
+      ('''    s_api_lock lock;
+    s_voice *voice = source_of(pVoice);
+    if (voice == 0)
+        return E_INVALIDARG;
+    voice->volume = Volume;''', '''    s_voice *voice = source_of(pVoice); // (no API lock: a voice's own values)
+    if (voice == 0)
+        return E_INVALIDARG;
+    __atomic_store(&voice->volume, &Volume, __ATOMIC_RELAXED);'''),
       ('''    DWORD last_stage = 0;
     for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
         if (voice->type != k_voice_source) {

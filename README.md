@@ -10,7 +10,7 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-09): Playable on RG CubeXX at `360x360` (2× integer upscale), with exact 1:1 native `720x720` dynamic menus/pause screens and Halo CE-style CPU particles on Mali-G31: about 30 fps walking through quiet areas, 15-17 fps in full firefights on The Covenant (the open problem).**
+- **Status (2026-12-10): Playable on RG CubeXX at `360x360` (2× integer upscale), with exact 1:1 native `720x720` dynamic menus/pause screens and Halo CE-style CPU particles on Mali-G31: about 30 fps walking through quiet areas, about 20 fps averaged over firefights on The Covenant (48.5-50.2 ms; 30 there is the open problem).**
   - **Correction (2026-12-09 evening):** the 30 fps figures below were measured with timed inputs that, on The Covenant, walked the player into water and rocks. With a test autopilot that fights like a player, The Covenant runs 60-67 ms a frame in firefights and 33-40 ms in calm stretches; the CPU is the limit (the game, the GL driver and the audio engine each use most of a core). Details in the [devlog](docs/DEVLOG.md).
   - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
     - **Main Menu, Lobbies & In-Game Pause Menu:** Exact 1:1 native **`720x720`** crisp text on the RG CubeXX LCD, switching dynamically to `360x360` during live combat to reclaim `+9 ms/frame`.
@@ -44,6 +44,12 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-10: bloom every other frame, textures off the render thread, the Brutes no longer black.** The firefight
+autopilot on The Covenant averages 48.5-50.2 ms a frame (about 20 fps), down from 54.7-56.4 ms the same day: the
+bloom runs every other frame while the auto-exposure still runs every frame. Texture format conversion moved to a
+background thread, which cuts the render-thread time lost to texture bursts by about 60%. Brute and Covenant armour
+is lit from the level's light probes instead of a neutral ambient, so it is no longer black.
 
 **2026-12-09 (evening): real firefights, fewer freezes, and a correction.** A test autopilot now plays The Covenant like
 a player (fights the nearest enemy it can see, strafes, walks around rocks). Measured with it: 60-67 ms a frame in
@@ -222,7 +228,7 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-Yes — the game runs natively on the RG CubeXX's H700 chip: about **30 fps** walking through Sierra 117 and Valhalla and 15-17 fps in heavy firefights on The Covenant (being worked on), at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
+Yes — the game runs natively on the RG CubeXX's H700 chip: about **30 fps** walking through Sierra 117 and Valhalla and about 20 fps averaged over firefights on The Covenant (being worked on), at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.

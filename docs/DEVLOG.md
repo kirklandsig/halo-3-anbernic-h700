@@ -6,6 +6,47 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-10: bloom every other frame, textures off the render thread, and the Brutes are no longer black
+
+| A Brute up close, 360x360 | A firefight: needler rounds and an impact | Open ground by the rocks |
+| --- | --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360, a Brute up close](screenshots/covenant-brute-2026-12-10.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, a firefight with needler rounds](screenshots/covenant-firefight-2026-12-10.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, open ground by the rocks](screenshots/covenant-open-ground-2026-12-10.png) |
+
+Measured with the firefight autopilot on The Covenant, 200 s runs, 60-frame windows from frame 600, same day and same
+build apart from the change:
+
+| The Covenant, autopilot firefight | Mean | Median | p99 |
+| --- | --- | --- | --- |
+| Bloom every frame (2 runs) | 54.7-56.4 ms | 54.3-56.1 ms | 88-91 ms |
+| **Bloom every other frame, exposure every frame (4 runs)** | **48.5-50.2 ms** | **47.5-49.3 ms** | **79-85 ms** |
+
+**Bloom every other frame (-6 ms).** Halo 3's bloom is a chain of tiny passes (90x90 down to 6x6 and back up). On the
+Mali-G31 every switch between them waits on the GPU, about 9 ms a frame in all. The bloom now runs on every other frame;
+in between, the screen composites the last frame's bloom, which at 20 fps doesn't visibly lag. The catch: the same chain
+measures the scene's brightness for the auto-exposure. Skipping it made the game read a brightness of 0 on some frames,
+and everything that applies the exposure (the rifle, Covenant metal) went black. The brightness passes now run every
+frame, reading a copy of the last full frame's downsample. The brightness the game reads matches the every-frame bloom
+within 0.2 stops.
+
+**The black Brutes.** The handheld lighting path (albedo x light, one pass) lit objects with a neutral ambient, and
+Brute and Covenant armour, which gets its colour from tinted reflections, came out nearly black. Objects are now lit
+from the level's light probe at their position. The armour shows its texture again, though the colours aren't the
+console's yet (copper crates come out magenta). Keeping the original material shaders for those objects gets the
+colours right but costs 38 ms a frame on the handheld, so the fix has to live in the handheld shader.
+
+**Textures off the render thread (the lows).** Converting Xbox 360 texture formats (BC) to the Mali's (ETC2) ran on
+the render thread, so a new area or enemy type stalled a frame. Worst seen: 88 textures, 0.24 s of encoding, one
+0.49 s frame. Lightmaps now encode on a background thread behind a blurred placeholder, and a lightmap created again
+with the same data reuses the one already on the GPU. Ordinary mipmapped textures encode their small levels right
+away and their large ones in the background, and are sampled from the small ones until those land. In texture-heavy
+frames, render-thread encoding time fell from about 3.1 s to 1.0-1.3 s per run. The worst frames in play are now 0.31-0.36 s.
+They come from shaders created on first use and from the game's own thread.
+
+**Still open:** 30 fps in firefights (the GL driver's per-draw cost and the game thread are the walls), the Covenant
+armour colours, and the bubble shield's look.
+
+---
+
 ## 2026-12-09 (evening): real firefights, fewer freezes, and a correction
 
 | The Covenant on the handheld, 360x360: Brutes ahead | The autopilot closing on enemies by a rock | Open ground between fights |
