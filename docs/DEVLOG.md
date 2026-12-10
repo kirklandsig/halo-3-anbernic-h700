@@ -6,6 +6,48 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-09 (evening): real firefights, fewer freezes, and a correction
+
+| The Covenant on the handheld, 360x360: Brutes ahead | The autopilot closing on enemies by a rock | Open ground between fights |
+| --- | --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360, Brutes ahead in a firefight](screenshots/covenant-hunt-a-2026-12-09.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, enemies by a rock](screenshots/covenant-hunt-b-2026-12-09.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, open ground](screenshots/covenant-hunt-c-2026-12-09.png) |
+
+**A correction first.** The entry below says "locked 30 fps". Walking through quiet areas it is close (33-40 ms a
+frame); in a real fight it is not. Our scripted benchmark pressed buttons on a timer, and on The Covenant it walked
+the player into the water and into rocks (a rock filling the screen is a cheap frame). So we wrote a test autopilot that plays the start of The
+Covenant like a player: it picks the nearest enemy it can see, closes to 6-10 m, strafes, aims and fires bursts, and
+walks around rocks and trees (the line tests run in the game tick, beside the AI's own). Measured with it, at 360x360:
+
+| The Covenant, autopilot firefight (4 minutes) | Frame time | fps |
+| --- | --- | --- |
+| Calm stretches | 33-40 ms | 25-30 |
+| Full firefights | 60-67 ms | 15-17 |
+| Whole run after the intro | 59.4 ms mean | 16.8 |
+| Worst frame in play | 0.42 s, a checkpoint reload after dying; no other frame over 0.4 s | |
+
+In a firefight the handheld is CPU-bound on three threads at once: the game (88% of a core), the GL recording thread
+(88%: 700-800 draws a frame at ~40-50 us each, most of it inside the Mali driver's glDrawElements) and the audio engine (80%:
+XMA decoding, mixing, reverb). The GPU waits. Those are the next targets.
+
+**Fewer freezes (the lows):**
+- **Shaders compile in the background.** A shader missing from the program cache used to stop the game for 0.4-4.5 s
+  while the Mali compiled it. It now compiles on its own thread; its draws wait a moment. With 1 in 20 cached
+  shaders forced to recompile: frames over 500 ms 14 -> 6, time lost in hitches 20.4 -> 10.8 s.
+- **No more waiting a render frame for streamed memory.** The game thread used to block 5-6 ms a frame (250 ms in bad
+  frames) until the renderer acknowledged a streamed buffer; the notice is now queued.
+- **Lightmaps at half size.** Halo 3's lightmap arrays (1024x1024, 2-8 layers, no mipmaps) took 0.3-1.2 s each to
+  transcode to ETC2 on the handheld, at level start and again after an idle eviction mid-fight. They are now
+  box-filtered to 512 while transcoding (4x less memory, low-frequency lighting looks the same) and kept 16x longer.
+- **Texture levels above the size cap are no longer untiled**, and 16-bit textures convert to half floats with NEON
+  (4x faster; the Mali has no 16-bit normalized formats). The lightmaps' 2x2 box filter runs in NEON too (6.5x).
+
+**Fixed:** the motion tracker's enemy and ally blips floated above the tracker on the square screen (the HUD's
+origin now moves down with its bottom edge). **Still open:** the muzzle flash's flame shapes: the CPU particle path
+draws the glow at the barrel tip but skips particle *models* (the flame meshes).
+
+---
+
+
 ## 2026-12-09: 360x360 locked 30 fps, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31
 
 | Native 720x720 Main Menu | Native 720x720 Campaign Lobby (zero strip repeat) | Live 720x720 In-Game Pause Menu |

@@ -8,6 +8,10 @@
   - Sierra 117, the opening jungle (quiet, dense foliage);
   - The Covenant, the start of the level (from 2026-12-05 evening): an open battle on a lakeshore with marines, the
     Arbiter and enemies firing, long views. The harder of the two.
+- **Combat runs (from 2026-12-09 evening):** timed inputs walked the player into the water and into rocks (cheap
+  frames), so firefights are measured with a test autopilot, `HALO3_AUTOPILOT=hunt` (`src/input_autopilot.inc`): it
+  goes for the nearest enemy AI it can see, keeps 6-10 m away strafing, aims and fires bursts, and walks around rocks
+  and trees (line tests from the game tick). Its numbers are reported as calm stretches vs firefights.
 - **Conditions:** as a game launcher runs a port: the firmware's frontend (EmulationStation) stopped, the CPU
   governor on performance, the GPU's lowest frequency pinned to its highest. All three are restored afterwards.
 - **Numbers:** the game's own frame statistics every 10 frames (`HALO3_FRAME_STATS=10`): mean frame time, median, 99th
@@ -19,7 +23,7 @@
 - **No profiler in timing runs.** The renderer's pass profiler (`HALO3_GLES_PROFILE`) calls glFinish at each pass
   boundary, so it serialises the CPU and the GPU. It is used only to split a frame, never for frame rates.
 
-## Current settings (2026-12-09 — 1:1 30 FPS Max-Fidelity preset on RG CubeXX)
+## Current settings (2026-12-09 — 360x360 preset on RG CubeXX)
 
 | Setting | Value | What it does |
 | --- | --- | --- |

@@ -19,6 +19,7 @@
 
 ## Frame rate (RG CubeXX, last updated 2026-12-09)
 
+- **Correction (2026-12-09 evening):** in real firefights on The Covenant, measured with a test autopilot that fights like a player, 60-67 ms a frame (15-17 fps); calm stretches 33-40 ms. The 30 fps figures below were walking runs. CPU-bound (game thread, GL driver thread and audio engine each near a full core).
 - **1:1 30 FPS Max-Fidelity (`360x360` 2x integer scale in 3D + dynamic exact 1:1 native `720x720` Main Menu/Lobbies/Pause Menu via `HALO3_UI_RES_SCALE=menu` + Halo CE-style CPU particles `HALO3_PARTICLES=2` + bump maps, L1 SH & metallic specular/Fresnel rim + animated refracted water + smooth foliage fade + volumetric god-rays + `SHADOW_RES=256`):**
   - **Sierra 117 (`010_jungle`, moving & combat):** **29.8–30.0 fps** (`median 33.3–33.4 ms`, `p99 35.9–36.9 ms`, 0 skipped draws).
   - **Valhalla (`riverworld`, moving, AR firing, grenades, river):** **29.9–30.2 fps** (`median 33.0–33.5 ms`, 0 skipped draws).

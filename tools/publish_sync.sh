@@ -11,7 +11,7 @@ repo=${1:-$project/publish/halo-3-anbernic-h700}
 
 rm -rf "$repo/src" "$repo/tools"
 mkdir -p "$repo/src" "$repo/tools/device" "$repo/tools/glsl_check" "$repo/tools/tests" "$repo/docs"
-cp "$project"/src/*.cpp "$project"/src/*.h "$repo/src/"
+cp "$project"/src/*.cpp "$project"/src/*.h "$project"/src/*.inc "$repo/src/"
 for f in "$project"/tools/*.py "$project"/tools/*.sh; do cp "$f" "$repo/tools/"; done
 cp "$project"/tools/glsl_check/* "$repo/tools/glsl_check/"
 cp "$project"/tools/tests/* "$repo/tools/tests/"

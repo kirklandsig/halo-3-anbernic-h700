@@ -33,6 +33,9 @@
 #include <errno.h>
 #include <malloc.h>
 #include <pthread.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <sys/stat.h>
 #include <sched.h>
 #include <stdarg.h>
@@ -332,47 +335,205 @@ void scratch_done()
     }
 }
 
-// One w x h slice of `source` (rows row_pitch apart; BC: rows of blocks) into tightly packed texels of f.bytes.
-void convert_slice(const s_gl_format &f, uint32_t source_bytes, const uint8_t *source, uint32_t row_pitch, uint32_t w,
-                   uint32_t h, uint8_t *out)
+// ---- parallel conversion ----
+// Helper threads for the ETC transcoding of convert_slice, the costliest part of a texture's first upload (a 256x256
+// BC3 level takes tens of ms on an A53, and a new area brings dozens): the calling thread hands out rows of blocks
+// and converts rows itself until none is left. HALO3_GLES_CONVERT_THREADS helpers (default 3, 0: none).
+struct s_convert_job {
+    void (*run)(void *context, uint32_t row);
+    void *context;
+    uint32_t rows;
+    uint32_t next; // the next row to claim (atomic)
+};
+
+struct s_convert_pool {
+    pthread_mutex_t lock;
+    pthread_cond_t start, finished;
+    s_convert_job *job; // the job helpers may join, 0 between jobs
+    uint64_t generation;
+    uint32_t active;    // helpers in a job
+    uint32_t helpers;
+};
+s_convert_pool g_convert_pool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0,
+                                  0, 0 };
+pthread_once_t g_convert_once = PTHREAD_ONCE_INIT;
+pthread_mutex_t g_convert_caller = PTHREAD_MUTEX_INITIALIZER; // one job at a time (another caller converts alone)
+
+void claim_rows(s_convert_job &job)
 {
-    if (f.conversion == k_convert_etc) {
-        // each row of BC blocks decoded whole (4 texel rows), its 4x4 blocks encoded again
-        const uint32_t columns = (w + 3u) / 4u;
-        uint8_t *strip = (uint8_t *)malloc((size_t)columns * 64u);
-        if (strip == 0)
+    for (;;) {
+        const uint32_t row = __atomic_fetch_add(&job.next, 1u, __ATOMIC_RELAXED);
+        if (row >= job.rows)
             return;
-        for (uint32_t by = 0; by * 4u < h; by++) {
-            bc_decode(f.bc_kind, 0, source + (size_t)by * row_pitch, columns * 4u, 4, strip);
-            for (uint32_t bx = 0; bx < columns; bx++) {
-                uint8_t px[16][4];
-                for (uint32_t y = 0; y < 4; y++)
-                    memcpy(px[4 * y], strip + ((size_t)y * columns * 4u + bx * 4u) * 4u, 16);
-                uint8_t *o = out + ((size_t)by * columns + bx) * f.block_bytes;
-                int values[16];
-                switch (f.internal) {
-                case GL_COMPRESSED_RGB8_ETC2:
-                case GL_COMPRESSED_SRGB8_ETC2:
-                    etc::encode_etc1(px, o);
-                    break;
-                case GL_COMPRESSED_R11_EAC:
-                case GL_COMPRESSED_RG11_EAC:
-                    for (uint32_t c = 0; c < (f.internal == GL_COMPRESSED_RG11_EAC ? 2u : 1u); c++) {
-                        for (uint32_t i = 0; i < 16; i++)
-                            values[i] = (px[i][c] * 2047 + 127) / 255;
-                        etc::encode_eac(values, true, o + 8u * c);
-                    }
-                    break;
-                default: // RGBA8: the EAC alpha block, then the color block
-                    for (uint32_t i = 0; i < 16; i++)
-                        values[i] = px[i][3];
-                    etc::encode_eac(values, false, o);
-                    etc::encode_etc1(px, o + 8);
-                    break;
+        job.run(job.context, row);
+    }
+}
+
+void *convert_helper(void *)
+{
+    s_convert_pool &p = g_convert_pool;
+    uint64_t seen = 0;
+    pthread_mutex_lock(&p.lock);
+    for (;;) {
+        while (p.generation == seen)
+            pthread_cond_wait(&p.start, &p.lock);
+        seen = p.generation;
+        s_convert_job *job = p.job;
+        if (job == 0)
+            continue; // (finished before this helper woke)
+        p.active++;
+        pthread_mutex_unlock(&p.lock);
+        claim_rows(*job);
+        pthread_mutex_lock(&p.lock);
+        if (--p.active == 0)
+            pthread_cond_broadcast(&p.finished);
+    }
+    return 0;
+}
+
+uint32_t env_uint(const char *name, uint32_t fallback);
+
+void start_convert_helpers()
+{
+    const uint32_t wanted = env_uint("HALO3_GLES_CONVERT_THREADS", 3);
+    for (uint32_t i = 0; i < wanted && i < 8; i++) {
+        pthread_t thread;
+        if (pthread_create(&thread, 0, convert_helper, 0) != 0)
+            break;
+        pthread_setname_np(thread, "h3-convert");
+        pthread_detach(thread);
+        g_convert_pool.helpers++;
+    }
+}
+
+// run(context, row) for every row in 0..rows-1 (blocks: the work in all of them), on this thread and the helpers
+// (under 256 blocks, a small mip level, on this thread alone: waking the helpers would cost more).
+void parallel_rows(uint32_t rows, uint32_t blocks, void (*run)(void *, uint32_t), void *context)
+{
+    s_convert_job job = { run, context, rows, 0 };
+    pthread_once(&g_convert_once, start_convert_helpers);
+    s_convert_pool &p = g_convert_pool;
+    if (p.helpers == 0 || rows < 4 || blocks < 256u || pthread_mutex_trylock(&g_convert_caller) != 0) {
+        claim_rows(job);
+        return;
+    }
+    pthread_mutex_lock(&p.lock);
+    p.job = &job;
+    p.generation++;
+    pthread_cond_broadcast(&p.start);
+    pthread_mutex_unlock(&p.lock);
+    claim_rows(job);
+    pthread_mutex_lock(&p.lock);
+    p.job = 0; // every row is claimed: a helper waking now has nothing to join
+    while (p.active != 0)
+        pthread_cond_wait(&p.finished, &p.lock);
+    pthread_mutex_unlock(&p.lock);
+    pthread_mutex_unlock(&g_convert_caller);
+}
+
+// convert_slice's ETC transcoding: a row of BC blocks decoded whole (4 texel rows), its 4x4 blocks encoded again;
+// shrunk (shrink n): 2^n rows of BC blocks decoded, each texel encoded the mean of 2^n x 2^n source texels.
+struct s_etc_rows {
+    const s_gl_format *f;
+    const uint8_t *source;
+    uint32_t row_pitch, columns; // columns: output blocks
+    uint8_t *out;
+    uint32_t shrink;
+};
+__thread uint8_t *t_strip;
+__thread size_t t_strip_size;
+
+void etc_row(void *context, uint32_t by)
+{
+    const s_etc_rows &job = *(const s_etc_rows *)context;
+    const s_gl_format &f = *job.f;
+    const uint32_t columns = job.columns, k = 1u << job.shrink;
+    const size_t source_width = (size_t)columns * 4u * k;              // texels of a decoded source row
+    const size_t decoded = source_width * 4u * k * 4u, wanted = decoded + (k > 1u ? (size_t)columns * 64u : 0u);
+    if (t_strip_size < wanted) {
+        free(t_strip);
+        t_strip = (uint8_t *)malloc(wanted);
+        t_strip_size = t_strip != 0 ? wanted : 0u;
+        if (t_strip == 0)
+            return;
+    }
+    uint8_t *strip = t_strip;
+    for (uint32_t j = 0; j < k; j++)
+        bc_decode(f.bc_kind, 0, job.source + (size_t)(by * k + j) * job.row_pitch, (uint32_t)source_width, 4,
+                  strip + (size_t)j * 4u * source_width * 4u);
+    if (k > 1u) { // box filter: 4 rows of columns * 4 texels after the decoded ones
+        uint8_t *small = strip + decoded;
+        const uint32_t half = (k * k) / 2u, bits = 2u * job.shrink;
+#if defined(__aarch64__)
+        if (k == 2u) { // (the usual 1024 -> 512: 4 texels at a time, the same rounding, (sum + 2) >> 2)
+            const size_t out_texels = (size_t)columns * 4u;
+            for (uint32_t y = 0; y < 4u; y++) {
+                const uint8_t *r0 = strip + (size_t)(2u * y) * source_width * 4u, *r1 = r0 + source_width * 4u;
+                uint8_t *o = small + (size_t)y * out_texels * 4u;
+                for (size_t x = 0; x < out_texels; x += 4u, r0 += 32, r1 += 32, o += 16) {
+                    const uint8x16_t a0 = vld1q_u8(r0), a1 = vld1q_u8(r0 + 16), b0 = vld1q_u8(r1), b1 = vld1q_u8(r1 + 16);
+                    const uint16x8_t s01 = vaddl_u8(vget_low_u8(a0), vget_low_u8(b0)), s23 = vaddl_high_u8(a0, b0);
+                    const uint16x8_t s45 = vaddl_u8(vget_low_u8(a1), vget_low_u8(b1)), s67 = vaddl_high_u8(a1, b1);
+                    const uint16x8_t lo = vcombine_u16(vadd_u16(vget_low_u16(s01), vget_high_u16(s01)),
+                                                       vadd_u16(vget_low_u16(s23), vget_high_u16(s23)));
+                    const uint16x8_t hi = vcombine_u16(vadd_u16(vget_low_u16(s45), vget_high_u16(s45)),
+                                                       vadd_u16(vget_low_u16(s67), vget_high_u16(s67)));
+                    vst1q_u8(o, vcombine_u8(vrshrn_n_u16(lo, 2), vrshrn_n_u16(hi, 2)));
                 }
             }
+        } else
+#endif
+        for (uint32_t y = 0; y < 4u; y++)
+            for (uint32_t x = 0; x < columns * 4u; x++)
+                for (uint32_t c = 0; c < 4u; c++) {
+                    uint32_t sum = half;
+                    for (uint32_t dy = 0; dy < k; dy++) {
+                        const uint8_t *row = strip + ((size_t)(y * k + dy) * source_width + (size_t)x * k) * 4u + c;
+                        for (uint32_t dx = 0; dx < k; dx++)
+                            sum += row[4u * dx];
+                    }
+                    small[((size_t)y * columns * 4u + x) * 4u + c] = (uint8_t)(sum >> bits);
+                }
+        strip = small;
+    }
+    for (uint32_t bx = 0; bx < columns; bx++) {
+        uint8_t px[16][4];
+        for (uint32_t y = 0; y < 4; y++)
+            memcpy(px[4 * y], strip + ((size_t)y * columns * 4u + bx * 4u) * 4u, 16);
+        uint8_t *o = job.out + ((size_t)by * columns + bx) * f.block_bytes;
+        int values[16];
+        switch (f.internal) {
+        case GL_COMPRESSED_RGB8_ETC2:
+        case GL_COMPRESSED_SRGB8_ETC2:
+            etc::encode_etc1(px, o);
+            break;
+        case GL_COMPRESSED_R11_EAC:
+        case GL_COMPRESSED_RG11_EAC:
+            for (uint32_t c = 0; c < (f.internal == GL_COMPRESSED_RG11_EAC ? 2u : 1u); c++) {
+                for (uint32_t i = 0; i < 16; i++)
+                    values[i] = (px[i][c] * 2047 + 127) / 255;
+                etc::encode_eac(values, true, o + 8u * c);
+            }
+            break;
+        default: // RGBA8: the EAC alpha block, then the color block
+            for (uint32_t i = 0; i < 16; i++)
+                values[i] = px[i][3];
+            etc::encode_eac(values, false, o);
+            etc::encode_etc1(px, o + 8);
+            break;
         }
-        free(strip);
+    }
+}
+
+// One w x h slice of `source` (rows row_pitch apart; BC: rows of blocks) into tightly packed texels of f.bytes.
+// (shrink, ETC only: the slice encoded at (w >> shrink) x (h >> shrink), both multiples of 4: image_shrink)
+void convert_slice(const s_gl_format &f, uint32_t source_bytes, const uint8_t *source, uint32_t row_pitch, uint32_t w,
+                   uint32_t h, uint8_t *out, uint32_t shrink = 0)
+{
+    if (f.conversion == k_convert_etc) {
+        s_etc_rows job = { &f, source, row_pitch, ((w >> shrink) + 3u) / 4u, out, shrink };
+        const uint32_t rows = ((h >> shrink) + 3u) / 4u;
+        parallel_rows(rows, rows * job.columns, etc_row, &job);
         return;
     }
     const size_t out_row = (size_t)w * f.bytes;
@@ -439,8 +600,23 @@ void convert_slice(const s_gl_format &f, uint32_t source_bytes, const uint8_t *s
             }
             break;
         case k_convert_norm16:
-        case k_convert_snorm16:
-            for (uint32_t i = 0; i < w * f.components; i++) {
+        case k_convert_snorm16: {
+            uint32_t i = 0;
+#if defined(__aarch64__)
+            // four at a time: the A53's half conversion (FCVTN), ~10x the scalar loop (a 512x512 RGBA16 HDR
+            // texture took ~50 ms to convert on the handheld)
+            const bool is_signed = f.conversion == k_convert_snorm16;
+            const float32x4_t scale = vdupq_n_f32(is_signed ? 1.0f / 32767.0f : 1.0f / 65535.0f);
+            for (; i + 4u <= w * f.components; i += 4u) {
+                uint16x4_t v;
+                memcpy(&v, s + 2 * i, 8);
+                float32x4_t value = is_signed ? vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u16(v))) : vcvtq_f32_u32(vmovl_u16(v));
+                value = vmaxq_f32(vmulq_f32(value, scale), vdupq_n_f32(-1.0f));
+                const float16x4_t half = vcvt_f16_f32(value);
+                memcpy(o + 2 * i, &half, 8);
+            }
+#endif
+            for (; i < w * f.components; i++) {
                 uint16_t v;
                 memcpy(&v, s + 2 * i, 2);
                 float value = f.conversion == k_convert_norm16 ? (float)v / 65535.0f : (float)(int16_t)v / 32767.0f;
@@ -450,6 +626,7 @@ void convert_slice(const s_gl_format &f, uint32_t source_bytes, const uint8_t *s
                 memcpy(o + 2 * i, &half, 2);
             }
             break;
+        }
         case k_convert_zero:
             memset(o, 0, out_row);
             break;
@@ -578,6 +755,7 @@ struct s_image {
     uint32_t allocated;      // its GL storage exists (textures: from their first upload)
     uint32_t needs_clear;    // a render target whose new storage is not cleared yet (clear_new_target)
     uint32_t level_offset;   // the description's level that is GL level 0 (levels above it are not stored)
+    uint32_t shrink;         // a single-level ETC texture stored at width >> shrink (HALO3_GLES_SINGLE_LEVEL_MAX)
     uint64_t serial;         // (framebuffer cache keys too)
     GLint bound_swizzle[4];  // the texture object's swizzle now (the recording thread sets it)
     s_view own, sampled, array, swizzled;
@@ -691,8 +869,28 @@ struct s_compile_options {
     const s_shader *albedo;    // XE_HANDHELD_ALBEDO: the merged program's albedo fragment shader (HALO3_GLES_SINGLE_PASS)
 };
 
+// HALO3_GLES_ASYNC_COMPILE (on by default): a program the binary cache lacks is compiled on a thread of its own
+// ("h3-compile", its own context) instead of by the thread that asked for it, the recording thread at a draw or a
+// pipeline's creation: the Mali compiler takes 0.2-2 s for one, a frozen frame each time a new effect, weapon or
+// enemy is first seen. Until it is ready its draws use the generic program (a vertex specialization's) or are skipped.
+struct s_program;
+struct s_text;
+struct s_compile_job {
+    s_program *program;
+    s_text *defines;          // program_defines' (made once: it adds the program's bindings)
+    char cache_path[600], fail_path[600];
+    s_compile_job *next;
+};
+struct s_compile_queue {
+    pthread_mutex_t lock;
+    pthread_cond_t wake, stopped; // (stopped: the thread has exited, stop_compiles)
+    s_compile_job *first, *last;
+    bool started, stop;
+};
+
 struct s_program {
-    GLuint name;              // 0: did not link (draws with it are skipped)
+    GLuint name;              // 0: did not link (draws with it are skipped); set by the compile thread (release:
+                              // a drawing thread reads it with linked_name) when it compiled there
     s_shader *vertex, *geometry, *fragment, *compute;
     uint32_t unit_count;
     s_unit_binding units[k_units];
@@ -710,6 +908,7 @@ struct s_program {
     uint32_t spec_frame;      // ... in this frame (frame_serial)
     uint32_t spec_vf_gen;     // ... or this frontend vf_gen (when XeVertexFetch ring upload is skipped)
     uint32_t deferred;        // 1: not linked yet (linked at its first draw without a specialization)
+    uint32_t compiling;       // 1: queued for the compile thread (cleared when it is done, linked or not)
     s_compile_options options; // program_defines' choices for compile()
     uint32_t connected;       // the interpolants (bit n: xe_l<n>) linked between the stages (program_defines)
     s_shader *albedo;         // a merged program's albedo fragment shader (k_variant_merged)
@@ -1198,11 +1397,16 @@ struct s_gles {
     uint32_t no_shader_degamma;        // HALO3_GLES_NO_SHADER_DEGAMMA: 1 materials/handheld/water/early_alpha, 2 + post/HUD (except PWL readers)
     bool albedo_trim_varyings;         // HALO3_GLES_ALBEDO_TRIM_VARYINGS=1: disconnect xe_l* not feeding oC0 in no_normal FS
     uint32_t programs_linked, programs_loaded;
-    char driver[256];                  // GL_RENDERER and GL_VERSION (program binary cache keys)
+    bool async_compile;                // HALO3_GLES_ASYNC_COMPILE=0: a program the cache lacks compiles where it is asked for
+    uint32_t test_recompile;           // HALO3_GLES_TEST_RECOMPILE=N: every Nth program loaded in game is compiled instead
+    uint32_t test_recompile_count;
+    s_compile_queue compile;           // ... else on the compile thread (queue_compile)
+    char driver[256];                 // GL_RENDERER and GL_VERSION (program binary cache keys)
     char cache_dir[512];               // the program binary cache, empty: none
     FILE *program_list;                // <cache_dir>/programs.list, open to add to (0: none)
     s_array<s_listed> listed;          // its programs
     uint32_t compile_min_mb;           // HALO3_GLES_COMPILE_MIN_MB: in game, compile only with this much available
+    uint32_t single_level_max;         // HALO3_GLES_SINGLE_LEVEL_MAX (image_shrink)
     bool allocator_reports;            // HALO3_GLES_MEMORY=1
     s_profile profile;                 // HALO3_GLES_PROFILE
     double allocator_report_ms;
@@ -2169,10 +2373,14 @@ uint32_t memory_available_mb()
 // Covenant 73 MB, 128 there 90): 512 while more than 450 MB are free, 256 above 250 MB, else 128 (350 / 200 left
 // both levels ~60 MB at their low point). Looked up every
 // 32 textures (a level loads thousands).
+extern "C" uint32_t g_texture_cap_hint; // (vulkan_device.cpp: the levels above it are not converted)
+
 uint32_t texture_cap(s_gles *g)
 {
-    if (!g->texture_max_auto)
+    if (!g->texture_max_auto) {
+        __atomic_store_n(&g_texture_cap_hint, g->texture_max, __ATOMIC_RELAXED);
         return g->texture_max;
+    }
     const uint32_t stride = g->texture_max_auto == 2 ? 16u : 32u;
     if (g->texture_cap_checks++ % stride == 0) {
         const uint32_t available = memory_available_mb();
@@ -2184,6 +2392,7 @@ uint32_t texture_cap(s_gles *g)
         if (cap != g->texture_cap_now)
             log_text("textures: at most %u texels a side from now (%u MB available)\n", cap, available);
         g->texture_cap_now = cap;
+        __atomic_store_n(&g_texture_cap_hint, cap, __ATOMIC_RELAXED);
     }
     return g->texture_cap_now;
 }
@@ -2196,8 +2405,9 @@ bool allocate_storage(s_gles *g, s_image *image, uint32_t offset)
     const s_gl_format &f = image->format;
     if (offset >= d.mip_levels)
         offset = d.mip_levels - 1u;
-    const GLsizei w = (GLsizei)(d.width >> offset != 0 ? d.width >> offset : 1u);
-    const GLsizei h = (GLsizei)(d.height >> offset != 0 ? d.height >> offset : 1u);
+    const uint32_t size_shift = offset + image->shrink;
+    const GLsizei w = (GLsizei)(d.width >> size_shift != 0 ? d.width >> size_shift : 1u);
+    const GLsizei h = (GLsizei)(d.height >> size_shift != 0 ? d.height >> size_shift : 1u);
     const GLsizei depth = (GLsizei)(d.depth >> offset != 0 ? d.depth >> offset : 1u);
     const GLsizei levels = (GLsizei)(d.mip_levels - offset);
     while (g_gl.glGetError() != GL_NO_ERROR) {
@@ -2220,7 +2430,8 @@ bool allocate_storage(s_gles *g, s_image *image, uint32_t offset)
     image->level_offset = offset;
     image->allocated = 1;
     for (uint32_t level = offset; level < d.mip_levels; level++) {
-        const uint64_t lw = d.width >> level != 0 ? d.width >> level : 1u, lh = d.height >> level != 0 ? d.height >> level : 1u;
+        const uint32_t ls = level + image->shrink;
+        const uint64_t lw = d.width >> ls != 0 ? d.width >> ls : 1u, lh = d.height >> ls != 0 ? d.height >> ls : 1u;
         const uint64_t z = image->target == GL_TEXTURE_3D ? (d.depth >> level != 0 ? d.depth >> level : 1u) : d.array_layers;
         const uint64_t bytes = (f.block_bytes != 0 ? (lw + 3u) / 4u * ((lh + 3u) / 4u) * f.block_bytes : lw * lh * f.bytes) * z;
         image->bytes += bytes;
@@ -2403,11 +2614,31 @@ bool bc1_has_alpha(const uint8_t *blocks, uint32_t row_pitch, uint32_t columns, 
     return false;
 }
 
+// HALO3_GLES_SINGLE_LEVEL_MAX (default 512, 0: off): a texture without mips (the size cap drops levels, so it never
+// applies) is encoded at most this large, each texel the mean of the source's (a power of two smaller). In Halo 3
+// these are mostly the BSP lightmap arrays, 1024x1024 BC3 in 2-8 layers: on the handheld 0.3-1 s of ETC encoding
+// at a time on the recording thread (at the level's start, and again after an idle eviction), 4x the memory.
+uint32_t image_shrink(const s_gles *g, const s_image *image, const s_gpu_image_region *regions, uint32_t region_count)
+{
+    const s_gpu_image_desc &d = image->desc;
+    if (g->single_level_max == 0 || d.mip_levels != 1 || image->format.conversion != k_convert_etc ||
+        image->target == GL_TEXTURE_3D || region_count != 1 || regions[0].width != d.width ||
+        regions[0].height != d.height)
+        return 0;
+    uint32_t shrink = 0;
+    while (((d.width >> shrink) > g->single_level_max || (d.height >> shrink) > g->single_level_max) &&
+           ((d.width >> (shrink + 1u)) & 3u) == 0 && ((d.height >> (shrink + 1u)) & 3u) == 0 &&
+           (d.width >> (shrink + 1u)) != 0 && (d.height >> (shrink + 1u)) != 0)
+        shrink++;
+    return shrink;
+}
+
 gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image_handle, const s_gpu_image_region *regions,
                            uint32_t region_count, const void *data, uint32_t size)
 {
     s_gles *g = self_of(gpu);
     s_profile_scope profile(g, "texture upload (recording thread)");
+    const double upload_start = now_ms();
     if (g->allocator_reports) {
         allocator_report(g);
         __atomic_add_fetch(&g->upload_bytes, (uint64_t)size, __ATOMIC_RELAXED);
@@ -2455,6 +2686,7 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image_handle, const 
                 image->format = make_format(GL_RGB565, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2, k_class_float,
                                             k_convert_bc1_565);
         }
+        image->shrink = image_shrink(g, image, regions, region_count);
         if (!allocate_storage(g, image, offset))
             return k_gpu_error;
     }
@@ -2490,15 +2722,16 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image_handle, const 
             image->uploaded_levels |= 1u << (r.mip_level & 31u);
             continue;
         }
-        uint8_t *converted = scratch(converted_size(f, r.width, r.height));
+        const uint32_t shrink = image->shrink;
+        uint8_t *converted = scratch(converted_size(f, r.width >> shrink, r.height >> shrink));
         if (converted == 0) {
             result = k_gpu_out_of_memory;
             continue;
         }
         for (uint32_t s = 0; s < slices; s++) {
             convert_slice(f, image->source_bytes, source + (size_t)slice_pitch * s, row_pitch, r.width, r.height,
-                          converted);
-            upload_slice(image, level, first_slice + s, r.width, r.height, converted);
+                          converted, shrink);
+            upload_slice(image, level, first_slice + s, r.width >> shrink, r.height >> shrink, converted);
         }
         image->uploaded_levels |= 1u << (r.mip_level & 31u);
     }
@@ -2506,6 +2739,20 @@ gpu_result op_image_upload(s_gpu_backend *gpu, s_gpu_image *image_handle, const 
     g_gl.glBindTexture(image->target, 0);
     forget_active_texture(g);
     sync_worker(g);
+    // the uploads that hold a frame: what they are (a texture without mips is never capped)
+    const double upload_ms = now_ms() - upload_start;
+    if (upload_ms > 40.0) {
+        const s_gpu_image_desc &d = image->desc;
+        uint32_t texels = 0;
+        for (uint32_t i = 0; i < region_count; i++)
+            if (regions[i].mip_level >= image->level_offset)
+                texels += regions[i].width * regions[i].height *
+                          (regions[i].layer_count != 0 ? regions[i].layer_count : 1u) * (regions[i].depth != 0 ? regions[i].depth : 1u);
+        LOG_LIMIT(300u, "slow texture upload %.1f ms: %s %ux%ux%u, %u levels (stored from %u), %u layers, %u regions, "
+                  "%u kilotexels converted (shrink %u), frame %u\n", upload_ms, gpu_format_name(d.format), d.width,
+                  d.height, d.depth, d.mip_levels, image->level_offset, d.array_layers, region_count, texels >> 10,
+                  image->shrink, g->frame_serial);
+    }
     return result;
 }
 
@@ -4298,9 +4545,8 @@ uint32_t program_ubo_mask(GLuint program)
 
 // Introspect a linked/loaded GL program: query active UBO bindings, and (with HALO3_GLES_FAST_BINDS=1) compact
 // p->units[], p->buffers[] (non-storage) and p->attributes[] down to what the linked shaders actually read.
-void program_introspect(s_gles *g, s_program *p)
+void program_introspect(s_gles *g, s_program *p, GLuint program)
 {
-    const GLuint program = p->name;
     p->ubo_mask = program_ubo_mask(program);
     if (!g->fast_binds)
         return;
@@ -4654,31 +4900,15 @@ uint32_t available_mb()
     return found ? (uint32_t)(kb >> 10) : 0xffffffffu;
 }
 
-// Links p from the cache or compiles it (warming: the start's compiles of the listed programs, whatever the memory).
-void link_program(s_gles *g, s_program *p, bool warming)
+__thread bool t_compile_thread;
+
+// Compiles and links p into `program` (link_program's cache lacked it), caches it, and publishes p->name; takes
+// `defines`. (warming: the start's compiles of the listed programs, whatever the memory.)
+void compile_program(s_gles *g, s_program *p, GLuint program, s_text *defines, const char *cache_path,
+                     const char *fail_path, bool warming, double start)
 {
     s_shader *const vertex = p->vertex, *const geometry = p->geometry, *const fragment = p->fragment;
     s_shader *const compute = p->compute;
-    const double start = g->log_links ? now_ms() : 0.0;
-    s_text *defines = program_defines(g, p);
-    if (defines == 0)
-        return;
-    const GLuint program = g_gl.glCreateProgram();
-    char cache_path[600] = {}, fail_path[600] = {};
-    if (program_cache_path(g, p, defines, "bin", cache_path, sizeof(cache_path))) {
-        if (load_binary(program, cache_path)) {
-            free(defines);
-            p->name = program;
-            program_introspect(g, p);
-            __atomic_add_fetch(&g->programs_loaded, 1u, __ATOMIC_RELAXED);
-            if (g->log_links)
-                log_text("loaded program (modules %u / %u) in %.1f ms\n",
-                         (compute != 0 ? compute : vertex)->module_index, fragment != 0 ? fragment->module_index : 0u,
-                         now_ms() - start);
-            return;
-        }
-        program_cache_path(g, p, defines, "fail", fail_path, sizeof(fail_path));
-    }
     const uint32_t first_module = (compute != 0 ? compute : vertex)->module_index;
     const uint32_t fragment_module = fragment != 0 ? fragment->module_index : 0u;
     const char *skip = fail_path[0] != 0 && file_exists(fail_path) ? "it did not compile before" : 0;
@@ -4747,7 +4977,8 @@ void link_program(s_gles *g, s_program *p, bool warming)
         g_gl.glDeleteShader(shaders[i]);
     }
     free(defines);
-    malloc_trim(0); // the compiler's 100+ MB, freed but kept by the allocator: back to the system
+    if (!t_compile_thread) // (the compile thread trims once its queue drains: a trim locks every arena)
+        malloc_trim(0); // the compiler's 100+ MB, freed but kept by the allocator: back to the system
     if (!linked) {
         g_gl.glDeleteProgram(program);
         if (fail_path[0] != 0)
@@ -4755,15 +4986,154 @@ void link_program(s_gles *g, s_program *p, bool warming)
                 fclose(f);
         return;
     }
-    p->name = program;
-    program_introspect(g, p);
+    program_introspect(g, p, program);
     if (cache_path[0] != 0)
         save_binary(program, cache_path);
+    __atomic_store_n(&p->name, program, __ATOMIC_RELEASE); // (after its bindings: linked_name)
     if (g->log_links) {
         const uint32_t n = __atomic_add_fetch(&g->programs_linked, 1u, __ATOMIC_RELAXED);
         log_text("linked program %u (modules %u / %u) in %.1f ms, rss %u MB\n", n, first_module, fragment_module,
                  now_ms() - start, rss_mb());
     }
+}
+
+// A program's GL name for a draw: 0 while the compile thread has it (or it did not link).
+GLuint linked_name(const s_program *p) { return __atomic_load_n(&p->name, __ATOMIC_ACQUIRE); }
+
+void *compile_thread(void *context)
+{
+    s_gles *g = (s_gles *)context;
+    s_compile_queue &q = g->compile;
+    t_compile_thread = true;
+    pthread_mutex_lock(&q.lock);
+    for (;;) {
+        while (q.first == 0 && !q.stop)
+            pthread_cond_wait(&q.wake, &q.lock);
+        if (q.stop)
+            break;
+        s_compile_job *job = q.first;
+        q.first = job->next;
+        if (q.first == 0)
+            q.last = 0;
+        pthread_mutex_unlock(&q.lock);
+        if (gl_enter(g)) {
+            const double start = now_ms();
+            compile_program(g, job->program, g_gl.glCreateProgram(), job->defines, job->cache_path, job->fail_path,
+                            false, start);
+            log_text("background compile of a program: %s in %.0f ms\n",
+                     linked_name(job->program) != 0 ? "linked" : "not linked", now_ms() - start);
+        } else {
+            free(job->defines);
+        }
+        __atomic_store_n(&job->program->compiling, 0u, __ATOMIC_RELEASE);
+        free(job);
+        pthread_mutex_lock(&q.lock);
+        if (q.first == 0) {
+            pthread_mutex_unlock(&q.lock);
+            malloc_trim(0); // the compiles' freed memory back to the system, once the queue drains
+            pthread_mutex_lock(&q.lock);
+        }
+    }
+    q.started = false;
+    pthread_cond_broadcast(&q.stopped);
+    pthread_mutex_unlock(&q.lock);
+    g_gl.eglMakeCurrent(g->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    return 0;
+}
+
+// Hands p's compile to the compile thread (started the first time); false: compile it now.
+bool queue_compile(s_gles *g, s_program *p, s_text *defines, const char *cache_path, const char *fail_path)
+{
+    s_compile_queue &q = g->compile;
+    s_compile_job *job = (s_compile_job *)calloc(1, sizeof(s_compile_job));
+    if (job == 0)
+        return false;
+    job->program = p;
+    job->defines = defines;
+    snprintf(job->cache_path, sizeof(job->cache_path), "%s", cache_path);
+    snprintf(job->fail_path, sizeof(job->fail_path), "%s", fail_path);
+    s_lock lock(&q.lock);
+    if (q.stop) {
+        free(job);
+        return false;
+    }
+    if (!q.started) {
+        pthread_t thread;
+        pthread_attr_t attributes;
+        pthread_attr_init(&attributes);
+        pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+        q.started = pthread_create(&thread, &attributes, compile_thread, g) == 0;
+        pthread_attr_destroy(&attributes);
+        if (!q.started) {
+            free(job);
+            return false;
+        }
+        pthread_setname_np(thread, "h3-compile");
+    }
+    if (q.last != 0)
+        q.last->next = job;
+    else
+        q.first = job;
+    q.last = job;
+    pthread_cond_signal(&q.wake);
+    return true;
+}
+
+// Stops the compile thread (its queued compiles dropped) and waits for it: before the programs are freed.
+void stop_compiles(s_gles *g)
+{
+    s_compile_queue &q = g->compile;
+    pthread_mutex_lock(&q.lock);
+    q.stop = true;
+    while (q.first != 0) {
+        s_compile_job *job = q.first;
+        q.first = job->next;
+        free(job->defines);
+        free(job);
+    }
+    q.last = 0;
+    pthread_cond_broadcast(&q.wake);
+    while (q.started)
+        pthread_cond_wait(&q.stopped, &q.lock);
+    pthread_mutex_unlock(&q.lock);
+}
+
+// Links p from the cache or compiles it (warming: the start's compiles of the listed programs, whatever the memory;
+// else, with HALO3_GLES_ASYNC_COMPILE, on the compile thread).
+void link_program(s_gles *g, s_program *p, bool warming)
+{
+    s_shader *const vertex = p->vertex, *const fragment = p->fragment, *const compute = p->compute;
+    const double start = g->log_links ? now_ms() : 0.0;
+    s_text *defines = program_defines(g, p);
+    if (defines == 0)
+        return;
+    const GLuint program = g_gl.glCreateProgram();
+    char cache_path[600] = {}, fail_path[600] = {};
+    const bool recompile = !warming && g->test_recompile != 0 &&
+                           __atomic_add_fetch(&g->test_recompile_count, 1u, __ATOMIC_RELAXED) % g->test_recompile == 0;
+    if (program_cache_path(g, p, defines, "bin", cache_path, sizeof(cache_path))) {
+        if (!recompile && load_binary(program, cache_path)) {
+            free(defines);
+            program_introspect(g, p, program);
+            p->name = program;
+            __atomic_add_fetch(&g->programs_loaded, 1u, __ATOMIC_RELAXED);
+            if (g->log_links)
+                log_text("loaded program (modules %u / %u) in %.1f ms\n",
+                         (compute != 0 ? compute : vertex)->module_index, fragment != 0 ? fragment->module_index : 0u,
+                         now_ms() - start);
+            return;
+        }
+        program_cache_path(g, p, defines, "fail", fail_path, sizeof(fail_path));
+    }
+    if (!warming && g->async_compile && compute == 0 && !file_exists(fail_path)) {
+        __atomic_store_n(&p->compiling, 1u, __ATOMIC_RELEASE);
+        if (queue_compile(g, p, defines, cache_path, fail_path)) {
+            g_gl.glDeleteProgram(program);
+            return;
+        }
+        __atomic_store_n(&p->compiling, 0u, __ATOMIC_RELEASE);
+    }
+    compile_program(g, p, program, defines, cache_path, fail_path, warming, start);
 }
 
 // ---- the program list ----
@@ -6465,8 +6835,12 @@ const s_program *specialized(s_gles *g, s_program *base)
             base->spec_vf_gen = direct_cpu ? g_gles_vf_gen : 0u;
             base->spec_frame = g->frame_serial;
         }
-        if (special != 0 && special->name != 0)
+        if (special != 0 && linked_name(special) != 0)
             return special;
+        // still compiling in the background: the base stands in only if it is linked already (linking it now would
+        // queue it behind the specialization, and the base's draws would wait for it: prepare_draw)
+        if (special != 0 && __atomic_load_n(&special->compiling, __ATOMIC_ACQUIRE))
+            return base;
     }
     ensure_linked(g, base);
     return base;
@@ -6611,7 +6985,7 @@ const s_capture *single_pass_match(s_gles *g, s_key_slot *mesh)
     if (mesh->program != 0) {
         s_program *merged = merged_program(g, base, mesh->program);
         const s_program *linked = merged != 0 ? specialized(g, merged) : 0;
-        if (linked != 0 && linked->name != 0)
+        if (linked != 0 && linked_name(linked) != 0)
             mesh->linked++;
     }
     if (mesh->first_capture == 0)
@@ -6627,7 +7001,7 @@ bool prepare_draw(s_gles *g, const s_capture *merge = 0)
 {
     const s_pipeline *p = g->pipeline;
     // (a deferred program links at its first draw: specialized)
-    const bool no_program = p == 0 || p->program == 0 || (p->program->name == 0 && !p->program->deferred);
+    const bool no_program = p == 0 || p->program == 0 || (linked_name(p->program) == 0 && !p->program->deferred);
     if (no_program || !g->rendering) {
         if (tracing(g))
             log_text("trace draw skipped: %s\n", p == 0 ? "no pipeline" : no_program ? "no program" : "not rendering");
@@ -6657,7 +7031,7 @@ bool prepare_draw(s_gles *g, const s_capture *merge = 0)
     // HALO3_GLES_SINGLE_PASS: a lighting draw with its mesh's captured albedo draw: the merged program, writing depth
     s_program *const base = merge != 0 ? merged_program(g, p->program, merge->program) : p->program;
     const s_program *program = base != 0 ? specialized(g, base) : 0;
-    if (program == 0 || program->name == 0) {
+    if (program == 0 || linked_name(program) == 0) {
         g->draws_skipped++;
         return false;
     }
@@ -7897,6 +8271,7 @@ void op_destroy(s_gpu_backend *gpu)
         }
         g->completed_serial = g->frame_serial + 2u;
         collect_retired(g);
+        stop_compiles(g);
         for (s_program *p = g->programs; p != 0;) {
             s_program *next = p->next;
             free_program(p);
@@ -8007,6 +8382,9 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
         return k_gpu_out_of_memory;
     pthread_mutex_init(&g->lock, 0);
     pthread_mutex_init(&g->pack_lock, 0);
+    pthread_mutex_init(&g->compile.lock, 0);
+    pthread_cond_init(&g->compile.wake, 0);
+    pthread_cond_init(&g->compile.stopped, 0);
     // A level load converts hundreds of MB of textures through short-lived buffers (the frontend's and the BC / ETC
     // conversions here). glibc raises its mmap threshold after each large free, so later buffers of that size come
     // from the arenas and stay there once freed: 350 MB of free arena memory killed the handheld's load. A fixed
@@ -8146,6 +8524,9 @@ extern "C" gpu_result gles_gpu_backend_create(const s_gpu_backend_create_info *i
     g_gl.glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &texels);
     g->max_texture_buffer_bytes = (uint32_t)(texels > 0 && texels < (1 << 28) ? texels : 1 << 28) * 4u;
     g->log_links = env_flag("HALO3_GLES_LOG_LINKS", false);
+    g->async_compile = env_flag("HALO3_GLES_ASYNC_COMPILE", true);
+    g->single_level_max = env_uint("HALO3_GLES_SINGLE_LEVEL_MAX", 512);
+    g->test_recompile = env_uint("HALO3_GLES_TEST_RECOMPILE", 0);
     if (const char *experiment = getenv("HALO3_GLES_EXPERIMENT")) {
         static const char *const k_names[] = { "", "discard", "tiny", "noncoherent", "flatfs", "mediump", "occlusion",
                                                "noalbedo", "flatlight", "skipdraws" };

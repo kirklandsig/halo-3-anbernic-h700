@@ -1928,7 +1928,181 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '            port_vk_resize_back_buffer(g_back_buffer_width, g_back_buffer_height, g_res_scale);\n'
        '        }\n'
        '    }\n'
-       '}\n'))
+       '}\n'),
+      # The resource pager's notice that it rewrote memory (port_vk_memory_streamed, on the main thread) no longer
+      # waits for the recording worker to run it: a waiting mailbox request runs after every packet published before
+      # it, so the game's main thread waited for the render thread's whole frame (H700 Covenant profile: 6 ms a frame,
+      # 250 ms in the frames a texture burst or a compile held the render thread). The request keeps its place in the
+      # packet order (the records it clears are the worker's); the worker frees it.
+      ('    bool asynchronous = false;\n};\n',
+       '    bool asynchronous = false;\n'
+       '    bool owned = false; // record_dispatch_async\'s: the worker frees it (malloc) after running it\n'
+       '};\n'),
+      ('template<class F> void record_sync(const F &f)\n',
+       '// A mailbox request no caller waits for (record_dispatch_async): the worker frees it after running it.\n'
+       'template<class F> struct s_record_async {\n'
+       '    s_record_request request;\n'
+       '    F f;\n'
+       '};\n'
+       'template<class F> void record_sync(const F &f);\n'
+       'template<class F> void record_dispatch_async(const F &f)\n'
+       '{\n'
+       '    static_assert(__is_trivially_copyable(F), "asynchronous closures must own trivial values");\n'
+       '    if (record_owner()) return record_post(f);\n'
+       '    s_record_client client;\n'
+       '    if (!client.admitted) return;\n'
+       '    auto *a = static_cast<s_record_async<F> *>(malloc(sizeof(s_record_async<F>)));\n'
+       '    if (!a) return record_sync(f);\n'
+       '    memcpy(static_cast<void *>(&a->f), &f, sizeof(F));\n'
+       '    a->request = {};\n'
+       '    a->request.command = record_command(a->f);\n'
+       '    a->request.owned = true;\n'
+       '    port_gpu_monitor_lock(g_record.monitor);\n'
+       '    a->request.after = record_head();\n'
+       '    record_enqueue_request(&a->request);\n'
+       '    port_gpu_monitor_unlock(g_record.monitor);\n'
+       '}\n'
+       '\n'
+       'template<class F> void record_sync(const F &f)\n'),
+      ('                record_run(r->command, tail);\n'
+       '                port_gpu_monitor_lock(g_record.monitor);\n'
+       '                g_record.servicing_request = false;\n'
+       '                r->done = true;\n',
+       '                record_run(r->command, tail);\n'
+       '                port_gpu_monitor_lock(g_record.monitor);\n'
+       '                g_record.servicing_request = false;\n'
+       '                if (r->owned)\n'
+       '                    free(r); // (record_dispatch_async: nobody waits for it)\n'
+       '                else\n'
+       '                    r->done = true;\n'),
+      ('        record_drop_export_hints();\n'
+       '        return record_dispatch([=] {\n'
+       '            port_vk_memory_streamed(base, size);\n'
+       '            record_finish_export_invalidation();\n'
+       '        });\n',
+       '        record_drop_export_hints();\n'
+       '        return record_dispatch_async([=] {\n'
+       '            port_vk_memory_streamed(base, size);\n'
+       '            record_finish_export_invalidation();\n'
+       '        });\n'),
+      # GLES with a texture size cap (HALO3_GLES_TEXTURE_MAX, g_texture_cap_hint from gles_backend.cpp): the levels
+      # above the cap are never stored (op_image_upload), so they are not untiled either: the conversion starts at the
+      # first level within the cap (xenos_texture_convert_from), as for a texture whose base level is not loaded. A
+      # 1024 texture capped at 256 was 94% wasted untiling and copying on the recording thread.
+      ('    s_pc_texture_info info;\n'
+       '    uint32_t base_extent = 0, mip_extent = 0;\n',
+       '    // the first level converted: 1 for a texture without base data (MinMipLevel 1), and on GLES the first within\n'
+       '    // its size cap (the levels above it are never stored)\n'
+       '    uint32_t first_level = texture->source.base == 0 && !as_array ? 1u : 0u;\n'
+       '    if (!g_vk && !as_array && desc.dimension != k_xenos_dimension_3d) {\n'
+       '        const uint32_t cap = __atomic_load_n(&g_texture_cap_hint, __ATOMIC_RELAXED);\n'
+       '        while (cap != 0 && first_level + 1u < desc.levels &&\n'
+       '               ((desc.width >> first_level) > cap || (desc.height >> first_level) > cap))\n'
+       '            first_level++;\n'
+       '    }\n'
+       '    s_pc_texture_info info;\n'
+       '    uint32_t base_extent = 0, mip_extent = 0;\n'),
+      ('    if (!xenos_texture_convert(&convert_desc, texture->source.base, base_extent, texture->source.mip,\n',
+       '    if (!xenos_texture_convert_from(&convert_desc, first_level, texture->source.base, base_extent, texture->source.mip,\n'),
+      ('    const uint32_t first_level = texture->source.base == 0 && !as_array ? 1u : 0u;\n'
+       '    const uint32_t levels = as_array ? 1u : info.levels;\n',
+       '    const uint32_t levels = as_array ? 1u : info.levels;\n'),
+      ('s_record_queue g_record;\n',
+       's_record_queue g_record;\n'
+       '// The GLES backend\'s texture size cap (its texture_cap(): 0 none): the texture levels above it are not converted.\n'
+       'extern "C" { uint32_t g_texture_cap_hint; }\n'),
+      # A texture without mips of a million texels or more (Halo 3's lightmap arrays) is evicted only after 16x the
+      # idle frames (~4.5 min at 300): converting it again held the recording thread for 0.1-0.6 s on the handheld
+      # (mid-fight), while it keeps ~2 MB (stored at half size, gles_backend.cpp image_shrink).
+      ('static void evict_stale_gpu_resources()\n',
+       'static uint32_t evict_idle_frames(const s_texture_entry *entry, uint32_t idle_frames)\n'
+       '{\n'
+       '    const uint64_t texels = (uint64_t)entry->width * entry->height * (entry->depth != 0 ? entry->depth : 1u);\n'
+       '    return !g_vk && entry->levels <= 1u && texels >= (1u << 20) ? idle_frames * 16u : idle_frames;\n'
+       '}\n'
+       '\n'
+       'static void evict_stale_gpu_resources()\n'),
+      ('                (now - entry->last_used_frame) >= idle_frames) {\n'
+       '                release_texture_image(entry);\n',
+       '                (now - entry->last_used_frame) >= evict_idle_frames(entry, idle_frames)) {\n'
+       '                if (evict_idle_frames(entry, idle_frames) != idle_frames) {\n'
+       '                    char text[160];\n'
+       '                    snprintf(text, sizeof(text), "textures: evicted idle %ux%ux%u (%u levels), unused for %u frames\\n",\n'
+       '                             entry->width, entry->height, entry->depth, entry->levels, now - entry->last_used_frame);\n'
+       '                    log_text(text);\n'
+       '                }\n'
+       '                release_texture_image(entry);\n'))
+# xenos_texture_convert_from: the conversion from a given level (patch_arm64.py: vulkan_device.cpp skips the levels
+# above the GLES texture size cap)
+patch('port/data/texture_convert.h',
+      ('int xenos_texture_convert(\n'
+       '    const struct s_xenos_texture_desc *desc,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    struct s_pc_texture_info *out_info);\n',
+       'int xenos_texture_convert(\n'
+       '    const struct s_xenos_texture_desc *desc,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    struct s_pc_texture_info *out_info);\n'
+       '/* The same from level `first_level` on (base may be NULL only when it is not 0): the output starts there and\n'
+       ' * info->level[0] describes it. */\n'
+       'int xenos_texture_convert_from(\n'
+       '    const struct s_xenos_texture_desc *desc, uint32_t first_level,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    struct s_pc_texture_info *out_info);\n'))
+patch('port/data/texture_convert.cpp',
+      ('extern "C" int xenos_texture_convert(\n'
+       '    const s_xenos_texture_desc *desc,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    s_pc_texture_info *out_info)\n'
+       '{\n',
+       'extern "C" int xenos_texture_convert(\n'
+       '    const s_xenos_texture_desc *desc,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    s_pc_texture_info *out_info)\n'
+       '{\n'
+       '    return xenos_texture_convert_from(desc, base ? 0u : 1u, base, base_size, mip, mip_size, out, out_size, out_info);\n'
+       '}\n'
+       '\n'
+       'extern "C" int xenos_texture_convert_from(\n'
+       '    const s_xenos_texture_desc *desc, uint32_t first_level,\n'
+       '    const void *base, size_t base_size,\n'
+       '    const void *mip, size_t mip_size,\n'
+       '    void *out, size_t out_size,\n'
+       '    s_pc_texture_info *out_info)\n'
+       '{\n'),
+      ('    const uint32_t first_level = base ? 0u : 1u;\n'
+       '    if (first_level >= desc->levels) return 0;\n',
+       '    if ((first_level == 0 && !base) || first_level >= desc->levels) return 0;\n'),
+      ('    // output omits level 0 when the base is missing: shift the level table\n'
+       '    const uint32_t skipped = info.level[first_level].offset;\n'
+       '    if (first_level) {\n'
+       '        for (uint32_t level = 0; level + 1 < desc->levels; ++level) {\n'
+       '            info.level[level] = info.level[level + 1];\n'
+       '            info.level[level].offset -= skipped;\n'
+       '        }\n'
+       '        memset(&info.level[desc->levels - 1], 0, sizeof(info.level[0]));\n'
+       '        info.levels = desc->levels - 1;\n'
+       '    }\n',
+       '    // output omits the levels before first_level (level 0 when the base is missing): shift the level table\n'
+       '    const uint32_t skipped = info.level[first_level].offset;\n'
+       '    if (first_level) {\n'
+       '        for (uint32_t level = 0; level + first_level < desc->levels; ++level) {\n'
+       '            info.level[level] = info.level[level + first_level];\n'
+       '            info.level[level].offset -= skipped;\n'
+       '        }\n'
+       '        memset(&info.level[desc->levels - first_level], 0, first_level * sizeof(info.level[0]));\n'
+       '        info.levels = desc->levels - first_level;\n'
+       '    }\n'))
 
 # Headless frame timing: HALO3_FRAME_STATS with the null device (HALO3_VULKAN=0), whose frames the Vulkan renderer's
 # report (vulkan_device.cpp) never sees. The H700 port's CPU gate is measured with it.
@@ -2342,6 +2516,10 @@ patch('port/sdk/runtime/port_config.c',
        'HANDHELD_SETTING(int, port_config_motion_blur, (int)handheld_value("HALO3_MOTION_BLUR", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(int, port_config_particles, (int)handheld_value("HALO3_PARTICLES", 1, 0, 2, number_of))\n'
        'HANDHELD_SETTING(int, port_config_particle_budget, (int)handheld_value("HALO3_PARTICLE_BUDGET", 320, 32, 4096, number_of))\n'
+       '// HALO3_FP_PARTICLE_SPEED=0..1: the speed of first-person additive particles in the CPU simulation (the muzzle\n'
+       '// flash; 1: as authored, the flash reaching out of the barrel)\n'
+       'HANDHELD_SETTING(float, port_config_fp_particle_speed,\n'
+       '                 (float)handheld_value("HALO3_FP_PARTICLE_SPEED", 100, 0, 100, decimal_of) / 100.0f)\n'
        'HANDHELD_SETTING(int, port_config_optional_resources,\n'
        '                 (int)handheld_value("HALO3_OPTIONAL_RESOURCES", 1, 0, 1, handheld_flag_of))\n'
        'HANDHELD_SETTING(float, port_config_detail_scale,\n'
@@ -2481,8 +2659,15 @@ patch('tu/interfacelibxbox/chud.cpp',
        '    if (port_config_hud_full_height() != 0 && view->window_count <= 1) {\n'
        '        const float pb_w = (float)(g_chud_draw_globals.pixel_bounds.x1 - g_chud_draw_globals.pixel_bounds.x0);\n'
        '        const float pb_h = (float)(g_chud_draw_globals.pixel_bounds.y1 - g_chud_draw_globals.pixel_bounds.y0);\n'
-       '        if (pb_w > 0.0f && pb_h > 0.0f && pb_w < pb_h * 1.5f)\n'
+       '        if (pb_w > 0.0f && pb_h > 0.0f && pb_w < pb_h * 1.5f) {\n'
+       '            const float authored_height = g_chud_draw_globals.height;\n'
        '            g_chud_draw_globals.height = g_chud_draw_globals.width * (pb_h / pb_w);\n'
+       '            // The motion sensor draws its blips around the layout\'s origin, a fixed point in the authored\n'
+       '            // virtual height, while its widget hangs from the bottom edge (bottom-left anchor): move the origin\n'
+       '            // down with that edge, or the blips float above the tracker.\n'
+       '            if (g_chud_draw_globals.origin.y > authored_height * 0.5f)\n'
+       '                g_chud_draw_globals.origin.y += g_chud_draw_globals.height - authored_height;\n'
+       '        }\n'
        '    }\n'
        '#endif\n'
        '    g_chud_draw_globals.curvature_amount = curved_hud ? 0.0f : persistent_user_data->curvature_amount;\n'))
@@ -2699,6 +2884,7 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '#if !defined(_XBOX) || defined(__clang__)\n'
        'extern "C" int __cdecl port_config_particles(void);\n'
        'extern "C" int __cdecl port_config_particle_budget(void);\n'
+       'extern "C" float __cdecl port_config_fp_particle_speed(void);\n'
        'extern "C" void __cdecl port_vk_particle_vb_dirty(const void *vb_data, unsigned int bytes);\n'
        'static void particle_cpu_frame_advance_all(float dt);\n'
        '#endif\n'
@@ -2830,6 +3016,7 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '        g_cpu_particles_storage = g_particle_gpu_vertex_buffer.address;\n'
        '    }\n'
        '    const int budget = port_config_particle_budget();\n'
+       '    const float fp_speed = port_config_fp_particle_speed();\n'
        '    int total_live = 0;\n'
        '    long max_dirty = -1;\n'
        '    c_particle_state_list states;\n'
@@ -2907,7 +3094,7 @@ patch('tu/graphicslibxbox/particle_block.cpp',
        '                        s.vx = (s.vx + s.ax * dt) * drag_mul;\n'
        '                        s.vy = (s.vy + s.ay * dt) * drag_mul;\n'
        '                        s.vz = (s.vz + (s.az - gravity) * dt) * drag_mul;\n'
-       '                        const float vmul = (is_fp && is_additive) ? 0.12f : 1.0f;\n'
+       '                        const float vmul = (is_fp && is_additive) ? fp_speed : 1.0f;\n'
        '                        s.px += s.vx * dt * vmul; s.py += s.vy * dt * vmul; s.pz += s.vz * dt * vmul;\n'
        '                        s.rot += s.rot_vel * dt;\n'
        '                        s.anim_frame += s.anim_rate * dt;\n'
@@ -3048,6 +3235,168 @@ patch('tu/blamlibxbox/campaign_metagame.cpp',
 #   reports sticks on ABS_Z/RX/RY/RZ (no ABS_X/Y) and sequential buttons 304..316 (BTN_C=306 West, BTN_WEST=308 L1,
 #   BTN_Z=309 R1, BTN_TL/TR Select/Start, BTN_TL2/TR2 Menu/L3, BTN_SELECT/START/MODE L2/R2/R3). Map them to physical
 #   Xbox 360 positions automatically while leaving standard gamepads untouched.
+# The XAudio engine's frame no longer holds the API lock across every voice (H700 combat profile: the main thread
+# waited ~3.6 ms a frame for it while the engine thread decoded and mixed): a game thread waiting for the lock gets it
+# between two voices (api_window); a voice released meanwhile is freed after the frame.
+patch('port/sdk/audio/xaudio_engine.cpp',
+      ('float g_output[k_frame_samples * k_master_channels];\n',
+       'float g_output[k_frame_samples * k_master_channels];\n'
+       '// The game threads waiting for the API lock (enter_api_lock), which process_frame lets in between voices\n'
+       '// (api_window), and the frame\'s own list of voices: a voice released in a window is only marked (magic 0), and\n'
+       '// freed when the frame ends.\n'
+       'volatile LONG g_api_waiting;\n'
+       'bool g_frame_active;\n'
+       's_voice *g_released;\n'
+       's_voice **g_frame_voices;\n'
+       'DWORD g_frame_capacity;\n'),
+      ('struct s_api_lock {\n    s_api_lock() { ensure_initialized(); EnterCriticalSection(&g_api_lock); }\n',
+       'void enter_api_lock()\n{\n'
+       '    InterlockedIncrement(&g_api_waiting);\n'
+       '    EnterCriticalSection(&g_api_lock);\n'
+       '    InterlockedDecrement(&g_api_waiting);\n}\n\n'
+       'struct s_api_lock {\n    s_api_lock() { ensure_initialized(); enter_api_lock(); }\n'),
+      ('''    DWORD last_stage = 0;
+    for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+        if (voice->type != k_voice_source) {
+            memset(voice->mix, 0, voice->channels * k_frame_samples * sizeof(float));
+            if (voice->type == k_voice_submix && voice->stage > last_stage)
+                last_stage = voice->stage;
+        }
+    }
+    for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+        if (voice->type != k_voice_source)
+            continue;
+        call_process_callback(voice);
+        process_source(voice);
+    }
+    for (DWORD stage = 0; stage <= last_stage; stage++) {
+        for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+            if (voice->type != k_voice_submix || voice->stage != stage)
+                continue;
+            call_process_callback(voice);
+            run_effects(voice);
+            if (g_trace)
+                trace_frame(voice);
+            route(voice);
+        }
+    }
+''', '''    DWORD last_stage = 0, count = 0;
+    for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+        count++;
+        if (voice->type != k_voice_source) {
+            memset(voice->mix, 0, voice->channels * k_frame_samples * sizeof(float));
+            if (voice->type == k_voice_submix && voice->stage > last_stage)
+                last_stage = voice->stage;
+        }
+    }
+    // the frame's voices as they are now (a window may change the list): without room for them, no windows
+    if (count > g_frame_capacity) {
+        DWORD capacity = g_frame_capacity != 0 ? g_frame_capacity : 64;
+        while (capacity < count)
+            capacity *= 2;
+        s_voice **voices = (s_voice **)allocate(capacity * (DWORD)sizeof(s_voice *));
+        if (voices != 0) {
+            release(g_frame_voices);
+            g_frame_voices = voices;
+            g_frame_capacity = capacity;
+        }
+    }
+    if (count > g_frame_capacity) {
+        for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+            if (voice->type != k_voice_source)
+                continue;
+            call_process_callback(voice);
+            process_source(voice);
+        }
+        for (DWORD stage = 0; stage <= last_stage; stage++) {
+            for (s_voice *voice = g_voices; voice != 0; voice = voice->next) {
+                if (voice->type != k_voice_submix || voice->stage != stage)
+                    continue;
+                call_process_callback(voice);
+                run_effects(voice);
+                if (g_trace)
+                    trace_frame(voice);
+                route(voice);
+            }
+        }
+    } else {
+        DWORD n = 0;
+        for (s_voice *voice = g_voices; voice != 0; voice = voice->next)
+            g_frame_voices[n++] = voice;
+        g_frame_active = true;
+        for (DWORD i = 0; i < n; i++) {
+            s_voice *voice = g_frame_voices[i];
+            if (voice->type != k_voice_source)
+                continue;
+            api_window();
+            if (voice->magic != k_voice_magic)
+                continue;
+            call_process_callback(voice);
+            if (voice->magic == k_voice_magic)
+                process_source(voice);
+        }
+        for (DWORD stage = 0; stage <= last_stage; stage++) {
+            for (DWORD i = 0; i < n; i++) {
+                s_voice *voice = g_frame_voices[i];
+                if (voice->type != k_voice_submix || voice->stage != stage)
+                    continue;
+                api_window();
+                if (voice->magic != k_voice_magic)
+                    continue;
+                call_process_callback(voice);
+                if (voice->magic != k_voice_magic)
+                    continue;
+                run_effects(voice);
+                if (g_trace)
+                    trace_frame(voice);
+                route(voice);
+            }
+        }
+    }
+'''),
+      ('''    run_engine_callbacks(XAUDIOENGINECALLBACKTYPE_FRAMEEND);
+}
+''', '''    run_engine_callbacks(XAUDIOENGINECALLBACKTYPE_FRAMEEND);
+    g_frame_active = false;
+    while (g_released != 0) {
+        s_voice *next = g_released->next;
+        free_voice(g_released);
+        g_released = next;
+    }
+}
+'''),
+      ('// Under the API lock: one XAudio frame, into g_output (6 channels, interleaved).\nvoid process_frame()\n',
+       '// Between two voices of a frame: a game thread waiting for the API lock takes it (process_frame holds it otherwise,\n'
+       '// from engine_thread). Waits for one of them to get in, a fraction of a millisecond at most.\n'
+       'void api_window()\n{\n'
+       '    const LONG waiting = g_api_waiting;\n'
+       '    if (waiting <= 0)\n        return;\n'
+       '    LeaveCriticalSection(&g_api_lock);\n'
+       '    for (int i = 0; i < 256 && g_api_waiting >= waiting; i++)\n        SwitchToThread();\n'
+       '    EnterCriticalSection(&g_api_lock);\n}\n\n'
+       'void free_voice(s_voice *voice);\n\n'
+       '// Under the API lock: one XAudio frame, into g_output (6 channels, interleaved).\nvoid process_frame()\n'),
+      ('''    free_voice(voice);
+    return 0;
+}
+''', '''    if (g_frame_active) {
+        // the engine's frame may still hold it (a window): marked here, freed when the frame ends
+        voice->magic = 0;
+        voice->next = g_released;
+        g_released = voice;
+    } else {
+        free_voice(voice);
+    }
+    return 0;
+}
+'''),
+      ('    case XAUDIOLOCKTYPE_LOCK:\n        EnterCriticalSection(lock);\n',
+       '    case XAUDIOLOCKTYPE_LOCK:\n        if (lock == &g_api_lock)\n            enter_api_lock();\n'
+       '        else\n            EnterCriticalSection(lock);\n'),
+      ('    free_voice(g_master);\n    g_master = 0;\n',
+       '    free_voice(g_master);\n    g_master = 0;\n    release(g_frame_voices);\n    g_frame_voices = 0;\n'
+       '    g_frame_capacity = 0;\n'))
+
 patch('port/sdk/runtime/input_linux.c',
       ('static int text_starts_with(const char *s, const char *prefix)\n'
        '{\n'
@@ -3234,6 +3583,45 @@ patch('port/sdk/runtime/input_linux.c',
        '    if (h700)\n'
        '        append(line, sizeof(line), " [Anbernic H700 Xbox layout]");\n'
        '    append(line, sizeof(line), "\\n");\n'))
+# Test runs: HALO3_AUTOPILOT steers controller 0's sticks from the player's own position and aim (src/input_autopilot.inc:
+# "hunt" fights the nearest enemy AI, or waypoints / a patrol; the timed scripts alone walked into water and rocks on
+# the handheld); HALO3_AUTOPILOT_LOG=N logs where the player is every N gamepad updates. Its line tests run in the game
+# tick (the ai.cpp hook below).
+patch('tu/blamlibxbox/input_xinput.cpp',
+      ('#include <string.h>\nstruct debug_gamepad_data;\n',
+       '#include <string.h>\n'
+       '#include <math.h>\n'
+       '#include <stdarg.h>\n'
+       '#include <stdio.h>\n'
+       '#include <stdlib.h>\n'
+       '#include "game/players.h"\n'
+       '#include "game/player_access.h"\n'
+       '#include "game/player_types.h"\n'
+       '#include "game/game_state_accessors.h"\n'
+       '#include "game/game_allegiance.h"\n'
+       '#include "memory/tls_globals.h"\n'
+       '#include "objects/object_header.h"\n'
+       '#include "objects/objects.h"\n'
+       '#include "objects/object_datum.h"\n'
+       '#include "objects/object_iterator.h"\n'
+       '#include "units/unit_types.h"\n'
+       '#include "ai/ai.h"\n'
+       'struct debug_gamepad_data;\n'
+       'extern "C" void port_write_error(const char *text); // (port_runtime.h: stderr)\n'
+       '\n' + open(os.path.join(SRC, 'input_autopilot.inc'), newline='').read()),
+      ('    unsigned long status = XInputGetState(user_index, &input);\n'
+       '    if (status == 0) {\n',
+       '    unsigned long status = XInputGetState(user_index, &input);\n'
+       '    if (status == 0 && user_index == 0)\n'
+       '        autopilot_update(&input);\n'
+       '    if (status == 0) {\n'))
+# (the autopilot's line tests: after the AI's, in the game tick)
+patch('tu/ailibxbox/ai.cpp',
+      ('void ai_update(void)\n{\n',
+       'extern "C" void autopilot_ai_tick(void); // (input_xinput.cpp: HALO3_AUTOPILOT)\n'
+       'void ai_update(void)\n{\n'),
+      ('            flocks_update();\n            ai_globals->initialized = true;\n',
+       '            flocks_update();\n            ai_globals->initialized = true;\n            autopilot_ai_tick();\n'))
 # Files earlier rounds changed that the port no longer needs: back to upstream.
 for rel in ('include/physics/havok_tag_unpack_64.h', 'port/sdk/xam/guide.h',
             # (handheld experiments measured and dropped: single pass, no normal target, selective albedo pass)
