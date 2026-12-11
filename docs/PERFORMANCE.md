@@ -133,7 +133,23 @@ is. Timing runs are therefore always a second start with a warm program cache.
 
 ## Where a frame goes
 
-With the pass profiler (each pass timed alone, 166 ms per frame at detail 0.5):
+**Now (2026-12-11, 360x360, a firefight on The Covenant):** GPU time per pass from the Mali's counters, with the pass
+profiler (each pass alone, 696 MHz), 62.6 ms per frame in all:
+
+| Pass | GPU | Fragment | Vertex |
+| --- | --- | --- | --- |
+| Lighting | 25.3 ms | 10.6 ms | 14.8 ms |
+| Albedo | 15.0 ms | 8.0 ms | 7.0 ms |
+| Water and transparents | 7.3 ms | 5.3 ms | 2.0 ms |
+| Upscale with display gamma (`HALO3_GLES_FAST_PRESENT=2`; mode 1, now the default, ~2 ms) | 6.2 ms | | |
+| Composite ~2.5, dither pass 1.0, bloom passes and copies ~0.1-0.2 each | ~5 ms | | |
+
+In play the GPU is about 96% busy in firefights once the driver's submission thread runs at nice -10
+(`HALO3_GLES_DRIVER_NICE`), and the thermal governor (power_allocator, control trip 70 C) holds it at 600 MHz for
+65-72% of a 200 s run. So a firefight frame is the GPU's work at its throttled clock; 30 fps there needs that work
+cut by about 40%.
+
+**Earlier (2026-12-05):** with the pass profiler (each pass timed alone, 166 ms per frame at detail 0.5):
 
 | Part | Share |
 | --- | --- |

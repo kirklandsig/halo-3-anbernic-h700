@@ -1,8 +1,9 @@
 // Mali hardware counters on the handheld (kbase r20p0, UK 11.x): what the GPU spends its cycles on while the game
 // runs. Opens its own kbase context, sets up the hwcnt reader for every block, dumps every INTERVAL ms and prints the
 // deltas summed over SECONDS, per block, as raw counter indices, then a named summary for the Mali-G31's v5 layout
-// (the indices it names are checked against each other at the end of main).
-//   mali_hwcnt [seconds=10] [interval_ms=100]
+// (the indices it names are checked against each other at the end of main). With `t`, also one line a dump: its
+// timestamp (CLOCK_MONOTONIC_RAW ms, kbase's clock) and the GPU's, fragment and vertex/tiler busy share since the last.
+//   mali_hwcnt [seconds=10] [interval_ms=100] [t]
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,6 +41,7 @@ int main(int argc, char **argv)
 {
     const double seconds = argc > 1 ? atof(argv[1]) : 10.0;
     const int interval = argc > 2 ? atoi(argv[2]) : 100;
+    const int timeline = argc > 3 && argv[3][0] == 't';
     int fd = open("/dev/mali0", O_RDWR | O_CLOEXEC);
     if (fd < 0) { perror("open /dev/mali0"); return 1; }
     struct kbase_ioctl_version_check version = { 11, 0 };
@@ -72,8 +74,19 @@ int main(int argc, char **argv)
         for (uint32_t i = 0; i < words; i++)
             if ((i & 63u) >= 4u) // the first four words of a block are its header
                 sum[i] += c[i];
-        if (first_ts == 0)
+        if (timeline && last_ts != 0 && blocks == 4) { // (the G31's job manager block: see the summary below)
+            const double span = (double)(meta.timestamp - last_ts) * 1e-9 * 696e6;
+            printf("t %.3f %.0f %.0f %.0f\n", (double)meta.timestamp / 1e6, 100.0 * c[6] / span, 100.0 * c[10] / span,
+                   100.0 * c[18] / span);
+        }
+        if (first_ts == 0) {
+            struct timespec raw;
+            clock_gettime(CLOCK_MONOTONIC_RAW, &raw);
+            if (timeline)
+                printf("first dump at %.3f ms, CLOCK_MONOTONIC_RAW now %.3f ms\n", (double)meta.timestamp / 1e6,
+                       raw.tv_sec * 1000.0 + raw.tv_nsec / 1e6);
             first_ts = meta.timestamp;
+        }
         last_ts = meta.timestamp;
         dumps++;
         ioctl(reader, KBASE_HWCNT_READER_PUT_BUFFER, &meta);

@@ -17,8 +17,9 @@
 - Distribution plan: a PortMaster-format zip for Knulli, muOS, ROCKNIX and other H700 firmware, as for the Halo CE
   port (https://github.com/kirklandsig/halo-ce-anbernic-rg35xx).
 
-## Frame rate (RG CubeXX, last updated 2026-12-10)
+## Frame rate (RG CubeXX, last updated 2026-12-11)
 
+- **2026-12-11 (current):** firefight autopilot on The Covenant 58-64 ms a frame (16-17 fps; p99 105-121 ms), walking the jungle 33.8 ms median (about 30 fps). The handheld lighting now applies the auto-exposure and decodes Halo 3's spherical-harmonic lightmaps and light probes in full (sun, shadows, PRT shadowing). Display gamma before the upscale (-3.7 ms) and the Mali driver's submission thread at nice -10 (about -2 to -4 ms) are on by default. In firefights the GPU is about 96% busy and thermally capped at 600 MHz for 65-72% of a run; the lighting pass's vertex shaders are the largest cost (14.8 of 62.6 ms). The 2026-12-10 figure below has not held up on later builds (53-67 ms averages).
 - **2026-12-10:** firefight autopilot on The Covenant averages 48.5-50.2 ms a frame (about 20 fps), from 54.7-56.4 ms the same day, with the bloom every other frame (the auto-exposure every frame); texture conversion moved to a background thread (render-thread time lost to texture bursts cut about 60%); Brute/Covenant armour lit from light probes instead of a black neutral ambient.
 - **Correction (2026-12-09 evening):** in real firefights on The Covenant, measured with a test autopilot that fights like a player, 60-67 ms a frame (15-17 fps); calm stretches 33-40 ms. The 30 fps figures below were walking runs. CPU-bound (game thread, GL driver thread and audio engine each near a full core).
 - **1:1 30 FPS Max-Fidelity (`360x360` 2x integer scale in 3D + dynamic exact 1:1 native `720x720` Main Menu/Lobbies/Pause Menu via `HALO3_UI_RES_SCALE=menu` + Halo CE-style CPU particles `HALO3_PARTICLES=2` + bump maps, L1 SH & metallic specular/Fresnel rim + animated refracted water + smooth foliage fade + volumetric god-rays + `SHADOW_RES=256`):**

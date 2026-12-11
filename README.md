@@ -10,7 +10,7 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
-- **Status (2026-12-10): Playable on RG CubeXX at `360x360` (2× integer upscale), with exact 1:1 native `720x720` dynamic menus/pause screens and Halo CE-style CPU particles on Mali-G31: about 30 fps walking through quiet areas, about 20 fps averaged over firefights on The Covenant (48.5-50.2 ms; 30 there is the open problem).**
+- **Status (2026-12-11): Playable on RG CubeXX at `360x360` (2× integer upscale), with native `720x720` menus and pause screens, Halo CE-style CPU particles, and the baked lighting decoded the way Halo 3 does it (sun, shadows, characters lit from the level's light probes): about 30 fps walking through quiet areas, 16-17 fps in firefights on The Covenant (58-64 ms a frame; 30 there is the open problem). Work in progress, no release yet.**
   - **Correction (2026-12-09 evening):** the 30 fps figures below were measured with timed inputs that, on The Covenant, walked the player into water and rocks. With a test autopilot that fights like a player, The Covenant runs 60-67 ms a frame in firefights and 33-40 ms in calm stretches; the CPU is the limit (the game, the GL driver and the audio engine each use most of a core). Details in the [devlog](docs/DEVLOG.md).
   - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
     - **Main Menu, Lobbies & In-Game Pause Menu:** Exact 1:1 native **`720x720`** crisp text on the RG CubeXX LCD, switching dynamically to `360x360` during live combat to reclaim `+9 ms/frame`.
@@ -44,6 +44,14 @@ same way.
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes.** The handheld
+lighting shader now applies the auto-exposure and decodes Halo 3's spherical-harmonic lightmaps in full, so the sun
+patches, shadows and bump relief are back; characters get the full light-probe lighting and precomputed shadowing.
+The display gamma now runs before the upscale (-3.7 ms a frame) and the Mali driver's submission thread runs at a
+higher priority (about -2 to -4 ms). A per-pass GPU profile puts the lighting pass's vertex shaders first (14.8 ms
+of a 62.6 ms frame), and the handheld runs its GPU thermally capped at 600 MHz for most of a firefight. Firefights
+measure 58-64 ms a frame, slower than the last entry's figure; the devlog explains what we know.
 
 **2026-12-10: bloom every other frame, textures off the render thread, the Brutes no longer black.** The firefight
 autopilot on The Covenant averages 48.5-50.2 ms a frame (about 20 fps), down from 54.7-56.4 ms the same day: the
@@ -117,7 +125,11 @@ half-precision overflow. Both are being worked on.
 
 ## Screenshots
 
-Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps).
+Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps) or from its screen.
+
+| The Covenant, 2026-12-11: sun and shade from the decoded lightmaps | The stream at the start of The Covenant | The handheld's screen (720x720 grab) |
+| --- | --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360 with sun and shadow from the decoded lightmaps](docs/screenshots/covenant-sun-and-shade-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, the stream and pine trunks](docs/screenshots/covenant-stream-2026-12-11.png) | ![Halo 3 The Covenant captured from the RG CubeXX's 720x720 screen](docs/screenshots/covenant-screen-grab-2026-12-11.png) |
 
 | Native 720x720 Main Menu (`HALO3_UI_RES_SCALE=menu`) | Native 720x720 Campaign Lobby (zero strip repeat) | Live 720x720 In-Game Pause Menu |
 | --- | --- | --- |
@@ -228,7 +240,7 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-Yes — the game runs natively on the RG CubeXX's H700 chip: about **30 fps** walking through Sierra 117 and Valhalla and about 20 fps averaged over firefights on The Covenant (being worked on), at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
+Yes — the game runs natively on the RG CubeXX's H700 chip: about **30 fps** walking through Sierra 117 and Valhalla and 16-17 fps in firefights on The Covenant (being worked on), at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.

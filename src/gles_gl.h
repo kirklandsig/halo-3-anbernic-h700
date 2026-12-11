@@ -547,6 +547,12 @@ void gles_thread_post(void (*fn)(void *), const void *args, uint32_t bytes);
 // gles_thread_call(f) for a lambda
 template <typename F> void gles_thread_run(F &f) { gles_thread_call([](void *p) { (*(F *)p)(); }, &f); }
 void gles_thread_report(char *text, size_t size); // the calls since the last report, one line
+// HALO3_GLES_THREAD_TIMING: names the next glBindFramebuffer for gles_thread_report_passes (kind << 56 | number << 32 |
+// width << 16 | height), and that report: the GL thread's time by pass since the last one, one line ("" without timing)
+void gles_thread_label(uint64_t label);
+void gles_thread_report_passes(char *text, size_t size);
+// HALO3_GLES_THREAD_TIMING: writes the GL thread's last binds, copies and swaps to `path` (queued; CLOCK_MONOTONIC_RAW)
+void gles_thread_timeline(const char *path);
 
 #ifdef __cplusplus
 extern "C" {

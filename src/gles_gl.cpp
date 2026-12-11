@@ -99,12 +99,13 @@ static_assert(sizeof(s_entry) == 16, "an entry's header");
 
 #define GLES_ID(ret, name, args) k_id_##name,
 enum : int { GLES_EGL_FUNCS(GLES_ID) GLES_GL_FUNCS(GLES_ID) k_id_glBufferStorageEXT, k_id_drain, k_id_call, k_id_post,
-             k_id_count };
+             k_id_label, k_id_idle, k_id_count };
 #undef GLES_ID
 #define GLES_NAME(ret, name, args) #name,
 const char *const k_names[] = { GLES_EGL_FUNCS(GLES_NAME) GLES_GL_FUNCS(GLES_NAME) "glBufferStorageEXT", "drain",
-                                 "gles_thread_call", "gles_thread_post" };
+                                 "gles_thread_call", "gles_thread_post", "gles_thread_label", "gl_idle" };
 #undef GLES_NAME
+constexpr uint32_t k_passes = 40; // HALO3_GLES_THREAD_TIMING's by-pass report: a frame's framebuffer binds
 
 // (cache lines: what one thread writes on every call apart from what the other reads)
 struct s_queue {
@@ -122,8 +123,25 @@ struct s_queue {
     uint64_t run_ns[k_id_count];                                // HALO3_GLES_THREAD_TIMING=1: the GL thread's time in each
     uint64_t cpu_ns[k_id_count];                                // (and its CPU time, for the few cpu_timed ones)
     uint32_t runs[k_id_count];
+    // ... and by pass: a frame's n-th glBindFramebuffer (labelled by gles_thread_label) and the calls up to the next,
+    // for which pass switch waits for the GPU and what each pass's recording costs
+    uint32_t pass, frames;
+    uint64_t label, pass_label[k_passes];
+    uint64_t pass_ns[k_passes], bind_ns[k_passes], bind_cpu_ns[k_passes];
+    uint32_t pass_runs[k_passes];
 };
 s_queue g_q;
+
+// HALO3_GLES_THREAD_TIMING: the GL thread's last k_events framebuffer binds, copies and swaps, and the times it had no
+// calls to run (gl_idle, over 50 us), timed by CLOCK_MONOTONIC_RAW (kbase's clock for the GPU counters: `mali_hwcnt
+// SECONDS MS t` lines up with them); written out by gles_thread_timeline. GL thread only.
+struct s_event {
+    uint64_t start, end, label;
+    int32_t id;
+};
+constexpr uint32_t k_events = 16384;
+s_event *g_events;
+uint32_t g_event_next;
 __thread bool t_defer;
 __thread bool t_quiet;  // the GL thread: its calls (gles_thread_call's, posted ones) neither count nor drain
 __thread bool t_waiter; // the deferred thread has a context of its own current, for waiting on fences
@@ -170,13 +188,40 @@ bool cpu_timed(int id)
 void run_timed(s_entry *e)
 {
     const int id = e->id;
-    const bool cpu = cpu_timed(id);
+    const bool cpu = cpu_timed(id), bind = id == k_id_glBindFramebuffer;
+    if (bind && g_q.pass + 1 < k_passes)
+        g_q.pass++;
+    const uint32_t pass = g_q.pass;
+    const bool event = g_events != 0 && (bind || id == k_id_eglSwapBuffers || id == k_id_glCopyTexSubImage2D ||
+                                         id == k_id_glFinish); // (glFinish: HALO3_GLES_PROFILE=1's pass ends)
+    const uint64_t raw_start = event ? now_ns(CLOCK_MONOTONIC_RAW) : 0;
     const uint64_t start = now_ns(), cpu_start = cpu ? now_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     e->run(e);
-    g_q.run_ns[id] += now_ns() - start;
-    if (cpu)
-        g_q.cpu_ns[id] += now_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+    const uint64_t wall = now_ns() - start;
+    if (event) {
+        s_event &v = g_events[g_event_next++ % k_events];
+        v.start = raw_start;
+        v.end = now_ns(CLOCK_MONOTONIC_RAW);
+        v.label = g_q.label;
+        v.id = id;
+    }
+    g_q.run_ns[id] += wall;
     g_q.runs[id]++;
+    g_q.pass_ns[pass] += wall;
+    g_q.pass_runs[pass]++;
+    if (cpu) {
+        const uint64_t cpu_ns = now_ns(CLOCK_THREAD_CPUTIME_ID) - cpu_start;
+        g_q.cpu_ns[id] += cpu_ns;
+        if (bind) {
+            g_q.bind_ns[pass] += wall;
+            g_q.bind_cpu_ns[pass] += cpu_ns;
+            g_q.pass_label[pass] = g_q.label;
+        }
+    }
+    if (id == k_id_eglSwapBuffers) {
+        g_q.pass = 0;
+        g_q.frames++;
+    }
 }
 
 void *gl_thread_main(void *)
@@ -186,8 +231,11 @@ void *gl_thread_main(void *)
     uint8_t *const ring = g_q.ring;
     const bool timing = g_q.timing;
     uint64_t at = 0;
+    uint64_t idle_since = 0; // the timeline's: when the GL thread ran out of calls (the recording thread behind)
     for (;;) {
         uint64_t end = __atomic_load_n(&g_q.written, __ATOMIC_ACQUIRE);
+        if (end == at && g_events != 0 && idle_since == 0)
+            idle_since = now_ns(CLOCK_MONOTONIC_RAW);
         for (int spin = 0; spin < 2000 && end == at; spin++) {
             relax();
             end = __atomic_load_n(&g_q.written, __ATOMIC_ACQUIRE);
@@ -199,6 +247,17 @@ void *gl_thread_main(void *)
                 futex_wait(&g_q.wake, wake);
             __atomic_store_n(&g_q.sleeping, 0u, __ATOMIC_RELAXED);
             continue;
+        }
+        if (idle_since != 0) {
+            const uint64_t now = now_ns(CLOCK_MONOTONIC_RAW);
+            if (now - idle_since > 50000u) {
+                s_event &v = g_events[g_event_next++ % k_events];
+                v.start = idle_since;
+                v.end = now;
+                v.label = g_q.label;
+                v.id = k_id_idle;
+            }
+            idle_since = 0;
         }
         for (uint32_t run = 1; at != end; run++) {
             s_entry *e = (s_entry *)(ring + (at & (k_ring_bytes - 1)));
@@ -801,6 +860,8 @@ bool gles_thread_enable(bool timing)
     if (g_q.ring == 0)
         return false;
     g_q.timing = timing;
+    if (timing)
+        g_events = (s_event *)calloc(k_events, sizeof(s_event));
     g_gl_direct = g_gl;
 #define GLES_STUB(ret, name, args) g_gl.name = &s_stub<k_id_##name, &s_gles_funcs::name, ret(*) args>::call;
     GLES_EGL_FUNCS(GLES_STUB)
@@ -940,4 +1001,61 @@ void gles_thread_report(char *text, size_t size)
     for (int i = 0; i < k_id_count; i++)
         if (const uint32_t others = __atomic_exchange_n(&g_q.others[i], 0u, __ATOMIC_RELAXED))
             line.add(" %s %u", k_names[i], others);
+}
+
+void gles_thread_label(uint64_t label)
+{
+    if (g_q.timing && t_defer)
+        queue_call([label] { g_q.label = label; }, k_id_label);
+}
+
+void gles_thread_timeline(const char *path)
+{
+    struct s_args {
+        char path[240];
+    } args = {};
+    snprintf(args.path, sizeof(args.path), "%s", path);
+    if (!g_q.timing || g_events == 0)
+        return;
+    gles_thread_post(
+        [](void *p) {
+            FILE *f = fopen(((s_args *)p)->path, "w");
+            if (f == 0)
+                return;
+            // oldest first: ms start, ms in the call, the call, the label as gles_thread_report_passes prints it
+            const uint32_t count = g_event_next < k_events ? g_event_next : k_events;
+            for (uint32_t i = g_event_next - count; i != g_event_next; i++) {
+                const s_event &v = g_events[i % k_events];
+                fprintf(f, "%.3f %.3f %s %c%u.%ux%u\n", v.start / 1e6, (v.end - v.start) / 1e6, k_names[v.id],
+                        (int)(v.label >> 56) != 0 ? (int)(v.label >> 56) : '?', (unsigned)(v.label >> 32) & 0xFFFFFFu,
+                        (unsigned)(v.label >> 16) & 0xFFFFu, (unsigned)v.label & 0xFFFFu);
+            }
+            fclose(f);
+        },
+        &args, sizeof(args));
+}
+
+void gles_thread_report_passes(char *text, size_t size)
+{
+    s_line line = { text, size };
+    if (size != 0)
+        text[0] = 0;
+    if (!g_q.timing)
+        return;
+    // (racy with the GL thread: a diagnostic)
+    const uint32_t frames = __atomic_exchange_n(&g_q.frames, 0u, __ATOMIC_RELAXED);
+    const double per_frame = frames != 0 ? 1.0 / frames : 0.0;
+    line.add("gl thread by pass over %u frames, ms a frame (n:label bind/CPU all calls):", frames);
+    for (uint32_t p = 0; p < k_passes; p++) {
+        const uint64_t ns = __atomic_exchange_n(&g_q.pass_ns[p], 0u, __ATOMIC_RELAXED);
+        const uint64_t bind = __atomic_exchange_n(&g_q.bind_ns[p], 0u, __ATOMIC_RELAXED);
+        const uint64_t cpu = __atomic_exchange_n(&g_q.bind_cpu_ns[p], 0u, __ATOMIC_RELAXED);
+        const uint32_t runs = __atomic_exchange_n(&g_q.pass_runs[p], 0u, __ATOMIC_RELAXED);
+        if (runs == 0)
+            continue;
+        const uint64_t label = g_q.pass_label[p];
+        line.add(" %u:%c%u.%ux%u %.2f/%.2f %.2f %.0f", p, (int)(label >> 56) != 0 ? (int)(label >> 56) : '?',
+                 (unsigned)(label >> 32) & 0xFFFFFFu, (unsigned)(label >> 16) & 0xFFFFu, (unsigned)label & 0xFFFFu,
+                 bind / 1e6 * per_frame, cpu / 1e6 * per_frame, ns / 1e6 * per_frame, runs * per_frame);
+    }
 }

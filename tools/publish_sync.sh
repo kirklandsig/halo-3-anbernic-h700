@@ -13,12 +13,13 @@ rm -rf "$repo/src" "$repo/tools"
 mkdir -p "$repo/src" "$repo/tools/device" "$repo/tools/glsl_check" "$repo/tools/tests" "$repo/docs"
 cp "$project"/src/*.cpp "$project"/src/*.h "$project"/src/*.inc "$repo/src/"
 for f in "$project"/tools/*.py "$project"/tools/*.sh; do cp "$f" "$repo/tools/"; done
-cp "$project"/tools/glsl_check/* "$repo/tools/glsl_check/"
-cp "$project"/tools/tests/* "$repo/tools/tests/"
+for f in "$project"/tools/glsl_check/* "$project"/tools/tests/*; do # files only (no __pycache__)
+    if [ -f "$f" ]; then cp "$f" "$repo/tools/$(basename "$(dirname "$f")")/"; fi
+done
 for f in "$project"/tools/device/*; do
     case "$f" in
         *.comp|*.vert|*.frag) ;; # shaders translated from the game: never published
-        *) cp "$f" "$repo/tools/device/" ;;
+        *) if [ -f "$f" ]; then cp "$f" "$repo/tools/device/"; fi ;;
     esac
 done
 cp "$project/documentation/gles-renderer.md" "$repo/docs/GLES-RENDERER.md"

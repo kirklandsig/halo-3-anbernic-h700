@@ -12,7 +12,10 @@ rm -f "$R/$name.log" "$R/$name.bin" "$R/$name.mem" "$R/$name.done"
 # an EmulationStation start still in progress (a previous run's restart) must settle first
 for i in 1 2 3 4 5 6 7 8 9 10; do pidof -x S31emulationstation >/dev/null || break; sleep 2; done
 es_was_running=0
-if pidof emulationstation >/dev/null; then
+# KEEP_ES=1: EmulationStation stays up (the memory a run from the menu has: ~80 MB less). Do not use it while anyone
+# watches: ES keeps playing its music and drawing over the game (a real launch from ES goes quiet), and its GPU use
+# skews the numbers. For a batch, `touch $R/keep_es_stopped` instead (session_tools/2026-12-10/batch70.sh).
+if [ -z "${KEEP_ES:-}" ] && pidof emulationstation >/dev/null; then
     es_was_running=1
     /etc/init.d/S31emulationstation stop >/dev/null 2>&1
     sleep 2

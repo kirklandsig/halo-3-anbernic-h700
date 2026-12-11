@@ -6,6 +6,78 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes
+
+| Sun and shade by the rocks, 360x360 | The stream at the start of The Covenant | The treeline, enemies ahead |
+| --- | --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360, sunlit grass and shaded rock with the restored lightmap lighting](screenshots/covenant-sun-and-shade-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, the stream and pine trunks](screenshots/covenant-stream-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, the treeline with enemies ahead](screenshots/covenant-treeline-2026-12-11.png) |
+
+| Before (2026-12-10): flat light, no sun or shadows | Now, grabbed from the handheld's screen (720x720) |
+| --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX before the lighting fix, flat and washed out](screenshots/covenant-open-ground-2026-12-10.png) | ![Halo 3 The Covenant on RG CubeXX after the lighting fix, captured from the 720x720 screen](screenshots/covenant-screen-grab-2026-12-11.png) |
+
+**The lighting.** A playtest of the last build: smoother, but the world was darker, textures looked off, plants got
+bright as you walked up to them, and characters were lit wrong. The causes, all in the handheld lighting shader (one
+pass, albedo times light, that stands in for Halo 3's material shaders):
+- **No auto-exposure.** The handheld shader never applied it. The plants and the few original shaders kept for
+  special materials did, so they brightened and dimmed with the exposure while the ground and rocks stayed dark: the
+  plants that "light up" as you approach.
+- **Half the lightmap.** Halo 3 bakes its lighting as spherical harmonics: per texel, the average light, its
+  direction in three bands and a dominant light's intensity, across 8 texture slices. The handheld shader read one
+  slice. It now decodes them as the game's own shader does (traced from the translated shader line by line), so the sun
+  patches, shadows and the bump maps' relief are back. Cost in the jungle: about 0.3 ms a frame.
+- **Characters, weapons and vehicles** are lit from the level's light probe with the full order-3 harmonics the game
+  computes, and with its precomputed visibility (PRT), which darkens trunks and objects under the canopy. Objects with
+  per-vertex lighting get the same decode as the lightmap.
+- **Unlit pine needles.** The renderer keeps some of the game's original shaders (the foliage's, among others), but
+  the frontend uploaded only the handheld shader's constants for them, so they drew with stale data. One function now
+  makes that decision for both sides.
+- **Blurry textures.** A low-memory rule dropped textures to 128 px whenever the firmware's frontend stayed resident;
+  its threshold is lower now.
+
+**Two speedups, on by default:**
+- **Display gamma before the upscale (-3.7 ms a frame, two A/B pairs).** The gamma ran fused into the upscale to the
+  720x720 screen. It now runs at 360x360, followed by a plain bilinear upscale: the order Xenia's presenter uses (and,
+  as far as we know, the console's display hardware). Screen grabs at the same spot look the same.
+- **The Mali driver's job-submission thread at a higher priority (about -2 to -4 ms).** In a firefight all four
+  cores are about 88% busy (game, GL thread, audio, the driver), and the thread that hands the GPU its work waited for
+  a core while the GPU sat idle. At nice -10 the GPU's idle time drops from about 5% to about 1%.
+
+Dropped after measuring: the screen's refresh holding the GPU back (drawing to an offscreen buffer instead changed
+nothing), pinning the audio to its own core (worse: the other threads crowd onto three cores), and raising the GL
+thread's priority (the handheld throttled harder).
+
+**Where the GPU's time goes** (a firefight on The Covenant, each pass timed alone at 696 MHz, so the passes don't
+overlap; 62.6 ms in all):
+
+| Pass | GPU | Fragment | Vertex |
+| --- | --- | --- | --- |
+| Lighting | 25.3 ms | 10.6 | **14.8** |
+| Albedo (surface colours) | 15.0 ms | 8.0 | 7.0 |
+| Water and transparents | 7.3 ms | 5.3 | 2.0 |
+| Upscale to the screen | 6.2 ms (now about 2) | | |
+| Composite, dither, bloom, copies | about 5 ms | | |
+
+The lighting pass's vertex work is twice the albedo pass's for the same triangles: its vertex shaders compute the
+per-vertex light and the atmospheric fog (the Mali Offline Compiler: 162 cycles a vertex for the pines' lighting
+shader, 31 for their albedo one). That is the next target. Dropping the pines' fog outright was tried: distant
+canopies turned into dark blotches, so it has to be a cheaper version of the same result.
+
+**Heat.** The thermal governor caps the GPU at 600 MHz (sometimes 504) for 65-72% of every 200 s firefight run, about
+14% of its speed. With the driver thread boosted, the GPU is about 96% busy in a firefight: its work, not the CPU, is
+now the wall.
+
+**The numbers.** The firefight autopilot on The Covenant with both speedups: 60.1-63.8 ms a frame on average, median
+58.3-60.4, p99 105-121 ms (16-17 fps); worst frame 0.40 s, plus one 1.17 s hitch in one run. That is slower than the
+last entry's 48.5-50.2 ms. Every firefight run since then, on later builds, has averaged 53-67 ms. The route the
+autopilot takes and the heat move a run by up to 7 ms, and the restored lighting costs a little GPU time, but we haven't
+pinned down the rest. Walking the jungle: 33.8 ms median, 35.1 mean (about 30 fps).
+
+**Still open:** 30 fps in firefights (the lighting pass's vertex shaders, then the dither pass nothing reads, then the
+heat), the tint of Brute and Covenant metal, and dynamic lights on objects.
+
+---
+
 ## 2026-12-10: bloom every other frame, textures off the render thread, and the Brutes are no longer black
 
 | A Brute up close, 360x360 | A firefight: needler rounds and an impact | Open ground by the rocks |
