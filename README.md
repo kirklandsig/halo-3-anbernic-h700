@@ -125,17 +125,34 @@ half-precision overflow. Both are being worked on.
 
 ## Screenshots
 
-Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps) or from its screen.
+Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps at the game's 360x360, shown at
+2x) or from its screen. Known look issue: the first-person weapon is too dark outside The Covenant.
 
-| The Covenant, 2026-12-11: sun and shade from the decoded lightmaps | The stream at the start of The Covenant | The handheld's screen (720x720 grab) |
+### Current build (2026-12-11)
+
+| Sierra 117: Pelicans over the Marine outpost | Sierra 117: the Forerunner structures, mid-mission | The Covenant: a Chopper and plasma fire |
 | --- | --- | --- |
-| ![Halo 3 The Covenant on RG CubeXX at 360x360 with sun and shadow from the decoded lightmaps](docs/screenshots/covenant-sun-and-shade-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, the stream and pine trunks](docs/screenshots/covenant-stream-2026-12-11.png) | ![Halo 3 The Covenant captured from the RG CubeXX's 720x720 screen](docs/screenshots/covenant-screen-grab-2026-12-11.png) |
+| ![Halo 3 Sierra 117 on RG CubeXX at 360x360, Pelicans flying over the Marine outpost](docs/screenshots/jungle-pelicans-2026-12-11.png) | ![Halo 3 Sierra 117 on RG CubeXX at 360x360, the Forerunner structures mid-mission](docs/screenshots/jungle-forerunner-structures-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, a Brute Chopper and blue plasma fire in a firefight](docs/screenshots/covenant-chopper-firefight-2026-12-11.png) |
 
-| Native 720x720 Main Menu (`HALO3_UI_RES_SCALE=menu`) | Native 720x720 Campaign Lobby (zero strip repeat) | Live 720x720 In-Game Pause Menu |
+| The Covenant: a plasma blast | The Covenant: Marines and Brutes | The Covenant, grabbed from the 720x720 screen |
+| --- | --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360, a plasma blast by a rock](docs/screenshots/covenant-plasma-blast-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, Marines fighting Brutes](docs/screenshots/covenant-marines-brutes-2026-12-11.png) | ![Halo 3 The Covenant captured from the RG CubeXX's 720x720 screen](docs/screenshots/covenant-screen-grab-2026-12-11.png) |
+
+| Valhalla: assault rifle fire, tracers and shell casings | Valhalla: the valley | Main menu at the screen's native 720x720 |
+| --- | --- | --- |
+| ![Halo 3 Valhalla on RG CubeXX at 360x360, assault rifle fire with tracers and shell casings](docs/screenshots/valhalla-rifle-fire-2026-12-11.png) | ![Halo 3 Valhalla on RG CubeXX at 360x360, the valley](docs/screenshots/valhalla-valley-2026-12-11.png) | ![Halo 3 main menu at native 720x720 on RG CubeXX](docs/screenshots/mainmenu-720x720-2026-12-11.png) |
+
+### Earlier builds
+
+| The Covenant, 2026-12-11 (morning): sun and shade from the decoded lightmaps | The stream at the start of The Covenant |
+| --- | --- |
+| ![Halo 3 The Covenant on RG CubeXX at 360x360 with sun and shadow from the decoded lightmaps](docs/screenshots/covenant-sun-and-shade-2026-12-11.png) | ![Halo 3 The Covenant on RG CubeXX at 360x360, the stream and pine trunks](docs/screenshots/covenant-stream-2026-12-11.png) |
+
+| Native 720x720 Main Menu (2026-12-09) | Native 720x720 Campaign Lobby (2026-12-09) | Live 720x720 In-Game Pause Menu (2026-12-09) |
 | --- | --- | --- |
 | ![Halo 3 Main Menu running natively at exact 1:1 720x720 on Anbernic RG CubeXX](docs/screenshots/mainmenu-720x720-2026-12-09.png) | ![Halo 3 Campaign Lobby running natively at 720x720 on RG CubeXX with Master Chief and Arbiter](docs/screenshots/lobby-720x720-2026-12-09.png) | ![Halo 3 live mid-combat Pause Menu automatically scaled to native 720x720 on RG CubeXX](docs/screenshots/pause-720x720-2026-12-09.png) |
 
-| Valhalla 360x360, 30.0 fps: live CPU-simulated AR muzzle flash | Valhalla 360x360: bullet impact sparks, muzzle flash & energy mist | Sierra 117 360x360, 30.0 fps: bump maps, specular AR & god-rays |
+| Valhalla 360x360 (2026-12-09): CPU-simulated AR muzzle flash | Valhalla 360x360 (2026-12-09): bullet impact sparks, muzzle flash & energy mist | Sierra 117 360x360 (2026-12-09): bump maps & god-rays |
 | --- | --- | --- |
 | ![Halo 3 Valhalla on RG CubeXX Mali-G31 at 360x360 30 fps with live CPU-simulated Assault Rifle muzzle flash](docs/screenshots/valhalla-muzzle-flash-360x360-2026-12-09.png) | ![Halo 3 Valhalla on RG CubeXX Mali-G31 with live bullet impact sparks, muzzle flash, and man-cannon glow](docs/screenshots/valhalla-sparks-360x360-2026-12-09.png) | ![Halo 3 Sierra 117 jungle on RG CubeXX at 360x360 30 fps with bump-mapped lighting, specular AR, and volumetric god-rays](docs/screenshots/jungle-360x360-2026-12-09.png) |
 

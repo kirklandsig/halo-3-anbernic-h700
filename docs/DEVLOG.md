@@ -73,8 +73,16 @@ last entry's 48.5-50.2 ms. Every firefight run since then, on later builds, has 
 autopilot takes and the heat move a run by up to 7 ms, and the restored lighting costs a little GPU time, but we haven't
 pinned down the rest. Walking the jungle: 33.8 ms median, 35.1 mean (about 30 fps).
 
+**A crash in a playtest, later the same day.** Mid-way through Sierra 117 the game ran out of memory and the system
+killed it. Resumed from the same checkpoint, the game holds about 765 MB of the handheld's 972 MB as soon as the level
+section loads. Launched from the firmware's menu, the menu (EmulationStation) stays resident behind it with another
+82 MB, which left about 50 MB. Then a new area needed about 25 shaders compiled for the first time, textures dropped to
+128 px, the system began re-reading the game's own code from the SD card (frames of 1-8 s), and it killed the game.
+Next: the frontend closed while the game runs, and less memory held per level.
+
 **Still open:** 30 fps in firefights (the lighting pass's vertex shaders, then the dither pass nothing reads, then the
-heat), the tint of Brute and Covenant metal, and dynamic lights on objects.
+heat), the memory headroom above, the tint of Brute and Covenant metal, the first-person weapon too dark outside The
+Covenant, and dynamic lights on objects.
 
 ---
 
