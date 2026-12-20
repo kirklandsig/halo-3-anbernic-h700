@@ -10,6 +10,9 @@ It is the sequel project to [Halo: Combat Evolved on the Anbernic RG35XX H](http
 which runs at 40-60 fps on the same chip and ships as a Knulli zip and a PortMaster zip. Halo 3 will be packaged the
 same way.
 
+**More native ports for these handhelds** (Mario Kart 7, Super Smash Bros. Brawl, New Super Mario Bros. Wii, Super Mario Galaxy and
+Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-ports).
+
 - **Status (2026-12-11): Playable on RG CubeXX at `360x360` (2× integer upscale), with native `720x720` menus and pause screens, Halo CE-style CPU particles, and the baked lighting decoded the way Halo 3 does it (sun, shadows, characters lit from the level's light probes): about 30 fps walking through quiet areas, 16-17 fps in firefights on The Covenant (58-64 ms a frame; 30 there is the open problem). Work in progress, no release yet.**
   - **Correction (2026-12-09 evening):** the 30 fps figures below were measured with timed inputs that, on The Covenant, walked the player into water and rocks. With a test autopilot that fights like a player, The Covenant runs 60-67 ms a frame in firefights and 33-40 ms in calm stretches; the CPU is the limit (the game, the GL driver and the audio engine each use most of a core). Details in the [devlog](docs/DEVLOG.md).
   - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
