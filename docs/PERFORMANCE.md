@@ -50,6 +50,27 @@ individual windows' 99th percentiles. The worst column gives the longest frame i
 The three runs each of `as38` and `as40pgo` came from separate sessions. Each alternated with a build we subsequently excluded.
 Differences in route, shader load and temperature make small gaps hard to interpret.
 
+### How often the corrected build reached 30 fps
+
+In the regular `as49` run, only four of 48 complete windows reported 30.0 fps at the log's precision.
+Frames 1981–2100 and 2341–2460 lasted about four seconds each. The 60 frames immediately after
+the first stretch averaged 15.8 fps. The worst frame, 1829, took 1.71 seconds.
+
+We tested two settings without changing the default. These are individual 200-second hunts on
+The Covenant with the same 300-frame warmup. Compare each change with its own control.
+
+| Test | Mean ms | Mean window p99 ms | Worst ms | Average fps |
+| --- | ---: | ---: | ---: | ---: |
+| GL thread timing enabled, 360×360 | 54.8 | 91.6 | 312.5 | 18.2 |
+| GL thread timing enabled, scene at 80% on each axis | 50.2 | 83.6 | 958.8 | 19.9 |
+| Normal settings, bloom every second frame | 52.7 | 87.6 | 1,712.2 | 19.0 |
+| Bloom every third frame, exposure every frame | 50.5 | 87.8 | 404.1 | 19.8 |
+
+With GL timing enabled at full size, the GL thread spent 23.2 ms per frame in 708 indexed draw
+calls and 12.9 ms binding framebuffers, including time waiting. The smaller scene had 36% fewer
+pixels and the different route averaged 8% fewer indexed draws, so the timing gap cannot be
+attributed to resolution alone. Neither setting reached 30 fps on average.
+
 ### Checking the picture before timing
 
 We repeated the opening on the RG CubeXX with the same settings and no input. In the second 300-frame

@@ -1,13 +1,21 @@
 # Roadmap
 
-Goal: Halo 3 playable on Allwinner H700 handhelds at 30 fps, the lows included, in a PortMaster-format zip.
+The goal is a PortMaster package for Allwinner H700 handhelds that sustains 30 fps through fights.
 
-## Done: performance, 1:1 native menus & CPU particles (0.6 fps → 30.0 fps)
+## Combat performance
 
-- **360x360 1:1 Max-Fidelity + dynamic 720x720 menus (`HALO3_UI_RES_SCALE=menu`):** Sierra 117 deep jungle combat (**29.8–30.0 fps**) and Valhalla combat + river (**29.9–30.2 fps**) hold locked 30 FPS with bump maps, L1-SH + metallic specular/rim, animated refracted water, smooth foliage fade, volumetric god-rays, and Halo CE-style CPU particles (`HALO3_PARTICLES=2`, zero compute shaders, restoring live muzzle flashes, bullet impact sparks, and energy glows on Mali-G31).
-- **16:9 Widescreen:** **30.0 fps** at 480x270 and **29.95–30.0 fps** at 512x288.
+The [CubeXX tests](PERFORMANCE.md) put full-scene firefights on The Covenant at about 18–21 fps.
+In one run of the corrected build, four of 48 windows reported 30.0 fps. The rest fell short.
+The next priorities are reducing the cost of submitting geometry and switching render targets, and
+finding the cause of long stalls during fights.
 
-## Now: playtesting and polish on the handheld
+## Display and particles
+
+The CubeXX preset renders gameplay at 360×360 and menus at 720×720. CPU particle simulation
+restored muzzle flashes, sparks and energy glows. Earlier 360×360 and widescreen walking tests
+reached about 30 fps. We track those separately from combat.
+
+## Playtesting on the handheld
 
 - Interactive testing on the RG CubeXX: more campaign levels, cutscenes, audio, gamepad controls, and display scaling on 720x720 / 640x480 / 720x480 screens.
 - Fold the adopted handheld tuning switches into config presets so players can switch seamlessly between 1:1 (720x720) and 4:3/16:9 presets.

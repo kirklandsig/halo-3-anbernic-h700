@@ -75,8 +75,12 @@ background, streamed memory no longer blocks the game for a render frame, and li
 no frame over 0.4 s in play except a checkpoint reload. The motion tracker's blips sit on the tracker again.
 
 **2026-12-09 — Earlier walking tests at 360x360, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31.**
-- **Halo CE-style CPU particle simulator (`HALO3_PARTICLES=2`, zero compute shaders):** Replaces Xbox 360's massive 7,497-line `particle_update` and 1,722-line `particle_spawn` compute shaders with Cortex-A53 CPU simulation feeding Bungie's real sprite sheets into a 55-line GLES billboard vertex shader (`handheld_particle_vs_main`). Fixing a Mali-G31 `262,144`-byte `GL_MAX_TEXTURE_BUFFER_SIZE` limit (moving particle vertices out of the 17.5 MB upload ring into a dedicated per-frame `<= 256 KB` upload buffer with a 200-row / 3,200-slot pool cap) restored live Assault Rifle muzzle flashes, bullet impact sparks, gunsmoke, and man-cannon energy mist on real Mali-G31 hardware at locked 30 fps.
-- **Exact 1:1 native `720x720` dynamic menus & pause screens (`HALO3_UI_RES_SCALE=menu`):** Benchmarking showed fixed 2× UI cost `+9 ms/frame` in 3D combat from 4× tone-mapping, while `360x360` (exact 2× integer scale to the 720×720 panel) ran locked 30 fps. Switching `_surface_display` dynamically to `2×` (`720x720`) whenever the Main Menu, Campaign/MP/Forge/Theater Lobby, or in-game Pause/Settings screen is open — and dropping to `1×` (`360x360`) in live 3D combat — gives console-sharp text everywhere AND locked **29.8–30.2 fps** in moving combat on Sierra 117 and Valhalla.
+- **CPU particles.** With `HALO3_PARTICLES=2`, the CPU updates particles and the GPU draws their sprites.
+  A dedicated upload buffer that fits the Mali-G31's 256 KiB limit restored muzzle flashes, sparks and smoke.
+- **Menu resolution.** With `HALO3_UI_RES_SCALE=menu`, menus and pause screens use 720×720. Gameplay
+  uses 360×360, which saved about 9 ms per frame in the earlier test. The near-30 fps readings on
+  Sierra 117 and Valhalla came from scripted walks with some firing. See the [combat results](#performance)
+  for sustained fights against enemies.
 - **Campaign Lobby 4× repeat & metallic specular fix (`HALO3_GLSL_ROWS=2`):** Uploading `xe_c_ps[108]` (4-strip tile origin) and `xe_c_vs[4]` (camera view vector) for handheld lighting shaders completely eliminated the repeating helmet silhouette and horizontal strip seams in lobbies while restoring metallic specular & Fresnel rim sheen on weapons, armor, and vehicles.
 - **Visual polish & RAM safety:** Upgraded water with dual-wave animated normals, scene refraction, Fresnel sky reflections, and sun sparkle; smoothed decorator/instance foliage fade to eliminate pop-in; and cut Menu → Campaign Lobby → Sierra 117 memory from `780 MB RSS / 39 MB free / 74 skipped shaders` to **`528 MB RSS / 374 MB free / 0 skipped shaders`**.
 
