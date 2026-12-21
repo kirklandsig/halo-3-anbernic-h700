@@ -13,17 +13,18 @@ same way.
 **More native ports for these handhelds** (Mario Kart 7, Super Smash Bros. Brawl, New Super Mario Bros. Wii, Super Mario Galaxy and
 Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-ports).
 
-- **Status (2026-12-21): playable on the RG CubeXX at `360x360` in the development build.** In six runs of our automated firefight test on The Covenant it averaged 38-46 ms a frame depending on the run (about 22-26 fps); the opening cutscene averaged about 28 fps. The first fight still pauses for about a second while graphics programs load. The goal is 30 fps in firefights. Details in the [devlog](docs/DEVLOG.md).
-- **Earlier status (2026-12-11): Playable on RG CubeXX at `360x360` (2× integer upscale), with native `720x720` menus and pause screens, Halo CE-style CPU particles, and the baked lighting decoded the way Halo 3 does it (sun, shadows, characters lit from the level's light probes): about 30 fps walking through quiet areas, 16-17 fps in firefights on The Covenant (58-64 ms a frame; 30 there is the open problem). Work in progress, no release yet.**
-  - **Correction (2026-12-09 evening):** the 30 fps figures below were measured with timed inputs that, on The Covenant, walked the player into water and rocks. With a test autopilot that fights like a player, The Covenant runs 60-67 ms a frame in firefights and 33-40 ms in calm stretches; the CPU is the limit (the game, the GL driver and the audio engine each use most of a core). Details in the [devlog](docs/DEVLOG.md).
-  - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
-    - **Main Menu, Lobbies & In-Game Pause Menu:** Exact 1:1 native **`720x720`** crisp text on the RG CubeXX LCD, switching dynamically to `360x360` during live combat to reclaim `+9 ms/frame`.
-    - **Sierra 117 (`010_jungle`, moving & fighting in deep jungle):** **29.8–30.0 fps** (`median 33.3–33.4 ms`, `p99 35.9–36.9 ms`, `0` skipped draws, `635 MB` RSS).
-    - **Valhalla (`riverworld`, moving, firing AR, throwing grenades, panning over river):** **29.9–30.2 fps** (`median 33.0–33.5 ms`, `p99 37.0–38.7 ms`, `0` skipped draws, `594 MB` RSS).
-    - **The Covenant (`100_citadel`, moving & firing on beach/ocean):** **26.2–28.8 fps** (`median 33.5–34.1 ms`, `0` skipped draws, `635–683 MB` RSS).
-    - **Menu → Campaign Lobby → Sierra 117 transition:** `528 MB` RSS, `374 MB` free RAM, `0` skipped shaders.
-  - **16:9 Widescreen (`400x225` Max-Fidelity / `480x270`–`512x288` Stage 36):** **30.0 fps** in Sierra 117 and **30.0 / 29.95 fps** in The Covenant.
-  - Built-in Anbernic H700 XX controls, audio, rumble, live muzzle flashes / bullet impact sparks / energy mist, and clean `MENU + START` quit are all working on hardware. Next: wider campaign playtesting and PortMaster packaging.
+**Work in progress on the RG CubeXX.** Gameplay renders at `360x360` and scales 2× to the screen. Menus and
+the pause screen run at `720x720`. Controls, rumble, audio and `MENU + START` to quit work on the handheld.
+
+**December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of
+The Covenant. Six firefight runs with the scene intact averaged **48.5–56.1 ms per frame** (about **18–21 fps**).
+The opening cinematic averaged **52.8–58.2 ms** (about **17–19 fps**). We still aim for 30 fps in combat.
+
+The corrected build (`as49`) averaged **52.7 ms per frame, or 19.0 fps**, in a 200-second firefight on
+The Covenant. The longest frame after startup took 1.71 seconds. The earlier comparison build (`as43`)
+averaged 47.2 ms, or 21.2 fps. These are single runs with different enemy encounters. The difference
+doesn't establish a speed gain or loss. Sustaining 30 fps would require finishing each frame in 33.3 ms.
+
 - **Test device:** Anbernic RG CubeXX (Allwinner H700, 720x720 screen, 1 GB RAM) running Knulli.
 - **Distribution plan:** a PortMaster-format zip for any H700 firmware (Knulli, muOS, ROCKNIX, ...), like the Halo CE
   port. No release yet.
@@ -49,7 +50,9 @@ Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-por
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
 
-**2026-12-21: firefights at 22-26 fps, The Covenant's opening at about 28.** Our automated firefight test on The Covenant now averages 38-46 ms a frame in the development build, depending on the run (58-64 ms on 2026-12-11). Three changes did it: cheaper shaders, a sound engine rewritten for the handheld processor's NEON vector unit (with a freeze at checkpoint reloads found and fixed on the way), and a cheaper game thread (physics, collision and vector maths). The first fight's pause while graphics programs load, about a second, is the next target.
+**2026-12-21 — Missing scenery in the faster build.** We withdrew the earlier benchmark after repeating the
+opening with five builds and checking the screen captures. Restoring the integer shifts in two unaligned
+vector loads brought the geometry back. The fix is in the source. See the [comparison](docs/DEVLOG.md) and [combat results](#performance).
 
 **2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes.** The handheld
 lighting shader now applies the auto-exposure and decodes Halo 3's spherical-harmonic lightmaps in full, so the sun
@@ -71,7 +74,7 @@ firefights, 33-40 ms in calm stretches; the earlier "locked 30 fps" held only fo
 background, streamed memory no longer blocks the game for a render frame, and lightmaps are transcoded at half size:
 no frame over 0.4 s in play except a checkpoint reload. The motion tracker's blips sit on the tracker again.
 
-**2026-12-09: 360x360 locked 30 fps, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31.**
+**2026-12-09 — Earlier walking tests at 360x360, exact 1:1 native 720x720 dynamic menus/pause screens, and Halo CE-style CPU particles on Mali-G31.**
 - **Halo CE-style CPU particle simulator (`HALO3_PARTICLES=2`, zero compute shaders):** Replaces Xbox 360's massive 7,497-line `particle_update` and 1,722-line `particle_spawn` compute shaders with Cortex-A53 CPU simulation feeding Bungie's real sprite sheets into a 55-line GLES billboard vertex shader (`handheld_particle_vs_main`). Fixing a Mali-G31 `262,144`-byte `GL_MAX_TEXTURE_BUFFER_SIZE` limit (moving particle vertices out of the 17.5 MB upload ring into a dedicated per-frame `<= 256 KB` upload buffer with a 200-row / 3,200-slot pool cap) restored live Assault Rifle muzzle flashes, bullet impact sparks, gunsmoke, and man-cannon energy mist on real Mali-G31 hardware at locked 30 fps.
 - **Exact 1:1 native `720x720` dynamic menus & pause screens (`HALO3_UI_RES_SCALE=menu`):** Benchmarking showed fixed 2× UI cost `+9 ms/frame` in 3D combat from 4× tone-mapping, while `360x360` (exact 2× integer scale to the 720×720 panel) ran locked 30 fps. Switching `_surface_display` dynamically to `2×` (`720x720`) whenever the Main Menu, Campaign/MP/Forge/Theater Lobby, or in-game Pause/Settings screen is open — and dropping to `1×` (`360x360`) in live 3D combat — gives console-sharp text everywhere AND locked **29.8–30.2 fps** in moving combat on Sierra 117 and Valhalla.
 - **Campaign Lobby 4× repeat & metallic specular fix (`HALO3_GLSL_ROWS=2`):** Uploading `xe_c_ps[108]` (4-strip tile origin) and `xe_c_vs[4]` (camera view vector) for handheld lighting shaders completely eliminated the repeating helmet silhouette and horizontal strip seams in lobbies while restoring metallic specular & Fresnel rim sheen on weapons, armor, and vehicles.
@@ -134,7 +137,16 @@ half-precision overflow. Both are being worked on.
 Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dumps at the game's 360x360, shown at
 2x) or from its screen. Known look issue: the first-person weapon is too dark outside The Covenant.
 
-### Current build (2026-12-11)
+### The Covenant on December 21
+
+Both captures come from the CubeXX screen. The cinematic has black bars. The sky remains too bright
+in some shots, and the first-person weapon can be very dark.
+
+| Transport in the opening, with the two vector loads fixed | Firefight during the earlier vector comparison |
+| --- | --- |
+| ![A transport carrying a Warthog over the water](docs/screenshots/covenant-transport-2026-12-21.png) | ![The shield recharge prompt during a firefight among the trees](docs/screenshots/covenant-firefight-2026-12-21.png) |
+
+### December 11
 
 | Sierra 117: Pelicans over the Marine outpost | Sierra 117: the Forerunner structures, mid-mission | The Covenant: a Chopper and plasma fire |
 | --- | --- | --- |
@@ -184,6 +196,29 @@ Captured on the Anbernic RG CubeXX by the game itself (direct Mali-G31 frame dum
 
 ## Performance
 
+### Firefights on The Covenant
+
+The autopilot approaches enemies, strafes and fires. Each number below is a run average or a range across runs.
+The route and the handheld's temperature vary, so these dates show progress across builds without isolating
+the cost of any one change.
+
+| Date | Build or change | Frame time | Approx. fps |
+| --- | --- | ---: | ---: |
+| Dec 9, evening | First combat autopilot | 60–67 ms | 15–17 |
+| Dec 10 | Bloom on alternate frames | 48.5–50.2 ms | 20–21 |
+| Dec 11 | Full lightmaps and character lighting | 58–64 ms | 16–17 |
+| Dec 20–21 | Shader changes (`as38`) | 56.1, 51.2, 48.5 ms | 18–21 |
+| Dec 20–21 | Sound and CPU changes with ThinLTO and profile-guided optimisation (`as40pgo`) | 51.2, 50.2, 52.1 ms | 19–20 |
+| Dec 21 | Earlier vector routines (`as43`, one run) | 47.2 ms | 21.2 |
+| Dec 21 | Corrected unaligned loads (`as49`, one run) | 52.7 ms | 19.0 |
+
+The 30 fps target allows 33.3 ms per frame. The [measurement notes](docs/PERFORMANCE.md) include long frames,
+the opening cinematic and the check for missing scenery.
+
+### Walking benchmarks (2026-12-05 to 12-09)
+
+These older routes often missed the fighting. On The Covenant the player sometimes walked into water or rocks.
+
 Measured on the RG CubeXX at fixed spots in Sierra 117 (the jungle) and The Covenant (from 2026-12-05 evening), with
 the firmware's frontend stopped and the CPU and GPU clocks pinned, as a game launcher does. Frame rates are averages over 10-frame windows
 after warm-up. "Worst" is the slowest frame in the window.
@@ -215,7 +250,7 @@ after warm-up. "Worst" is the slowest frame in the window.
 | 2026-12-07 | Live GLSL UBO rows, program introspection, stream-shared VBOs, fast present | 30.0 / 29.9 | 33.3 / 33.4 ms |
 | 2026-12-07 | Post/HUD degamma strip, Pass-1 live pruning, zero-extra-FBO bloom handoffs (480x270) | **30.0 / 30.0** | **33.3 / 33.2 ms** (worst p50 35.9 / 35.3) |
 | 2026-12-07 | **512x288 (+14% pixels): Sierra 117 / The Covenant** | **30.0 / 29.95** | **33.3 / 33.4 ms** (worst p50 33.9 / 37.8) |
-| 2026-12-09 | **360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live CPU particles (moving & combat): Sierra 117 / Valhalla / The Covenant** | **30.0 / 30.0 / 26.2–28.8** | **33.3 / 33.2 / 33.5–34.1 ms** (p99 35.9–38.7 ms, 0 skipped) |
+| 2026-12-09 | **360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live CPU particles (timed inputs): Sierra 117 / Valhalla / The Covenant** | **30.0 / 30.0 / 26.2–28.8** | **33.3 / 33.2 / 33.5–34.1 ms** (p99 35.9–38.7 ms, 0 skipped) |
 
 The first three rows were measured with a profiler that slowed the game somewhat. Where the frame goes now, and how
 it is measured: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
@@ -244,9 +279,9 @@ PortMaster on these devices. Other Mali handhelds (RK3326, RK3566) may run it la
 2. **The renderer:** the H700's Mali driver has no Vulkan, so the port adds a third rendering backend, OpenGL ES 3.2,
    behind the upstream renderer's backend interface. The game's Xbox 360 (Xenos) shaders are translated to GLSL ES at
    build time and compiled by the Mali driver on the handheld, with a program binary cache so it happens once.
-3. **The tuning:** the Mali-G31 has a single shader core, so the work is in doing less: cheaper translated shaders,
-   the game's own split-screen detail settings, a 480x270 internal resolution scaled to the screen, and avoiding
-   the driver's CPU stalls.
+3. **Tuning for the Mali-G31** uses cheaper shaders, the game's split-screen detail settings and fewer
+   driver stalls. The square preset renders the world at 360×360, scales it to 720×720 and draws menus at
+   the screen's native resolution.
 
 More: [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) and the [Mali-G31 notes](docs/MALI-G31-NOTES.md).
 
@@ -263,7 +298,9 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-Yes — the game runs natively on the RG CubeXX's H700 chip: about **30 fps** walking through Sierra 117 and Valhalla and 16-17 fps in firefights on The Covenant (being worked on), at **360x360** (exact 2× integer upscale to the 720×720 screen) with **exact 1:1 native 720×720** dynamic menus & pause screens, bump-mapped L1-SH + metallic specular lighting, animated refracted water, volumetric god-rays, and live CPU-simulated muzzle flashes & impact sparks (and **30 fps** in 16:9 widescreen at 480x270 / 512x288). It is in playtesting and PortMaster packaging next.
+Yes. On the RG CubeXX, quiet walks through Sierra 117 and Valhalla can reach 30 fps. The recent
+firefight runs on The Covenant average about **18–21 fps** with the scenery present. Other H700 models
+still need testing. The port is in development.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.

@@ -1,6 +1,87 @@
 # Performance: method and frame breakdown
 
-## How frames are measured
+## Combat benchmarks through December 21, 2026
+
+**December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of
+The Covenant. Six firefight runs with the scene intact averaged **48.5–56.1 ms per frame** (about **18–21 fps**).
+The opening cinematic averaged **52.8–58.2 ms** (about **17–19 fps**). We still aim for 30 fps in combat.
+
+The corrected build (`as49`) averaged **52.7 ms per frame, or 19.0 fps**, in a 200-second firefight on
+The Covenant. The longest frame after startup took 1.71 seconds. The earlier comparison build (`as43`)
+averaged 47.2 ms, or 21.2 fps. These are single runs with different enemy encounters. The difference
+doesn't establish a speed gain or loss. Sustaining 30 fps would require finishing each frame in 33.3 ms.
+
+### Firefights on The Covenant
+
+The autopilot approaches enemies, strafes and fires. Each number below is a run average or a range across runs.
+The route and the handheld's temperature vary, so these dates show progress across builds without isolating
+the cost of any one change.
+
+| Date | Build or change | Frame time | Approx. fps |
+| --- | --- | ---: | ---: |
+| Dec 9, evening | First combat autopilot | 60–67 ms | 15–17 |
+| Dec 10 | Bloom on alternate frames | 48.5–50.2 ms | 20–21 |
+| Dec 11 | Full lightmaps and character lighting | 58–64 ms | 16–17 |
+| Dec 20–21 | Shader changes (`as38`) | 56.1, 51.2, 48.5 ms | 18–21 |
+| Dec 20–21 | Sound and CPU changes with ThinLTO and profile-guided optimisation (`as40pgo`) | 51.2, 50.2, 52.1 ms | 19–20 |
+| Dec 21 | Earlier vector routines (`as43`, one run) | 47.2 ms | 21.2 |
+| Dec 21 | Corrected unaligned loads (`as49`, one run) | 52.7 ms | 19.0 |
+
+### Slow frames and the opening
+
+The December 20–21 comparisons use the CubeXX's 360×360 gameplay preset, with EmulationStation stopped
+and the stock 1.512 GHz CPU limit. The combat runs last 200 seconds and the opening runs 110 seconds.
+We discard frames 1–300 and average the remaining complete 60-frame windows. The p99 column averages the
+individual windows' 99th percentiles. The worst column gives the longest frame in any of those windows.
+
+| Test | Build | Mean ms | Mean window p99 ms | Worst ms |
+| --- | --- | ---: | ---: | ---: |
+| Firefight 1 | `as38` | 56.1 | 97.6 | 352.8 |
+| Firefight 2 | `as38` | 51.2 | 90.1 | 458.2 |
+| Firefight 3 | `as38` | 48.5 | 82.7 | 448.8 |
+| Firefight 1 | `as40pgo` | 51.2 | 86.7 | 344.7 |
+| Firefight 2 | `as40pgo` | 50.2 | 89.6 | 469.4 |
+| Firefight 3 | `as40pgo` | 52.1 | 86.6 | 297.2 |
+| Firefight | `as43` | 47.2 | 80.6 | 779.1 |
+| Firefight | `as49` | 52.7 | 87.6 | 1,712.2 |
+| Opening | `as38` | 58.2 | 119.7 | 1,040.7 |
+| Opening | `as40pgo` | 52.8 | 103.9 | 1,141.4 |
+
+The three runs each of `as38` and `as40pgo` came from separate sessions. Each alternated with a build we subsequently excluded.
+Differences in route, shader load and temperature make small gaps hard to interpret.
+
+### Checking the picture before timing
+
+We repeated the opening on the RG CubeXX with the same settings and no input. In the second 300-frame
+interval, the shader build issued about **660 draws per frame**. The build at `f36c537` (`as39b`) issued
+**266**. The audio-only comparison issued **629** and the profile-guided build issued **622**.
+Keeping the new audio and other CPU changes but restoring the previous VMX vector routines (`as43`) brought
+that count back to **626**. That isolates the regression to the vector changes or their interaction with the
+compiler. It also invalidates the earlier claim that profile-guided optimisation made the game slower.
+
+We then tested four builds, changing one part of the vector patch at a time. With normal inlining the
+count stayed at 241 draws per frame. Restoring the register accessors gave 229, and restoring the previous
+byte permutation gave 266. Only restoring integer shifts for the two partial loads (`lvlx` and `lvrx`)
+recovered the expected picture, at **622 draws per frame**. The cleaned build produces the same executable
+code as that test. It retains the new sound engine, register accessors, byte permutation and other CPU changes.
+
+The table-lookup loads passed 1,048,576 isolated pairs of unaligned reads at both optimisation levels.
+We know which change brings the scenery back. We still need to explain why those reads behave differently
+in the full game.
+
+Some shots of the sky still look too bright on multiple builds. We check the scenery and the recorded draw
+counts together. The counts alone cannot tell us that the lighting is right.
+
+The renderer reports cumulative draws every five frame reports. With `HALO3_FRAME_STATS=60`, subtract
+the first draw count from the second and divide by 300. Dividing the last count by the final frame number
+mixes two reporting intervals and can undercount the draws. Use this check on the same opening with the
+same graphics settings and warm caches. The autopilot takes different routes each run.
+
+Run `python3 tools/check_opening.py good.log candidate.log` on two idle openings. The check flags a drop
+of more than 25% in this interval. It rejects incomplete logs and requires the standard 60-frame reports.
+The threshold is a warning for this camera and preset. Confirm the result with captures before reporting speed.
+
+## How the earlier walking tests were measured
 
 - **Device:** Anbernic RG CubeXX (Allwinner H700: 4x Cortex-A53, Mali-G31 with one shader core at 696 MHz, 1 GB RAM),
   Knulli.
@@ -23,7 +104,7 @@
 - **No profiler in timing runs.** The renderer's pass profiler (`HALO3_GLES_PROFILE`) calls glFinish at each pass
   boundary, so it serialises the CPU and the GPU. It is used only to split a frame, never for frame rates.
 
-## Current settings (2026-12-09 — 360x360 preset on RG CubeXX)
+## Earlier settings (2026-12-09 — 360x360 preset on RG CubeXX)
 
 | Setting | Value | What it does |
 | --- | --- | --- |
@@ -37,7 +118,7 @@
 | `HALO3_GLES_HANDHELD_BUMP` / `HANDHELD_FOG` / `HANDHELD_WATER` | `1` / `0` / `1` | bump-mapped terrain + L1-SH metallic specular/Fresnel rim (`xe_c_vs[4]` + `xe_c_ps[108]` uploaded via `GLSL_ROWS=2`), real volumetric god-rays, and dual-wave animated refracted sparkling water |
 | `HALO3_GLES_STATIC_FOLIAGE` | foliage VS list | removes per-vertex wind oscillation math on distant tree foliage vertex shaders |
 
-Results (2026-12-09 — 360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live Mali-G31 CPU particles, active moving & combat input scripts, 0 skipped draws):
+Results (2026-12-09 — 360x360 1:1 Max-Fidelity + dynamic 720x720 menus + live Mali-G31 CPU particles, timed walking and firing scripts, 0 skipped draws):
 
 | Scene & preset | Steady-state FPS | Window median | Window p99 | Peak RSS | GPU images / buffers | Draws issued (skipped) |
 | --- | --- | --- | --- | --- | --- | --- |

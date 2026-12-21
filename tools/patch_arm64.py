@@ -4217,8 +4217,8 @@ if os.path.exists(stale):
 # The main thread's CPU work (Codex, 2026-12-20, codex-cpu 925645a..49a61a0 with the fixes from an independent review): a diff against this
 # script's own output, applied last. Mirror copies in 64 KiB chunks claimed by the caller and helpers alike, cheaper
 # slot / BSP / path / resource lookups, inlined VMX loads, shuffles and sweeps, temporary arrays no longer cleared
-# before they are filled. Same results bit for bit in its focused PC checks; one pair of handheld hunts against as35:
-# 62.0 / 59.5 -> 41.9 / 44.4 ms a frame. Edit the diff's files through src/game_cpu.diff. Files it touches that this
+# before they are filled. Use integer shifts for lvlx and lvrx. The TBL variant passed byte tests but
+# dropped scenery on the handheld. Edit src/game_cpu.diff. Files it touches that this
 # script did not write go back to HEAD (or away, if new) first, so a second run does not apply it twice: run it on an
 # upstream checkout you do not edit by hand.
 def apply_diff(path):

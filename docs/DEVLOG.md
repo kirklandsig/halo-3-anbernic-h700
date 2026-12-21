@@ -6,12 +6,44 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
-## 2026-12-21: firefights at 22-26 fps, The Covenant's opening at about 28
+## 2026-12-21 — Correction after checking the picture
 
-Our automated firefight test on The Covenant (an autopilot that fights like a player) now averages **38-46 ms a frame**
-in the development build, depending on the run: about 22-26 frames a second. The opening cutscene, with the Pelicans
-in the sky, averages **about 35.8 ms** (about 28 fps). For context, the 2026-12-11 build measured 58-64 ms a frame in
-the same firefight test, on a different day. Three pieces of work got it there:
+**December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of
+The Covenant. Six firefight runs with the scene intact averaged **48.5–56.1 ms per frame** (about **18–21 fps**).
+The opening cinematic averaged **52.8–58.2 ms** (about **17–19 fps**). We still aim for 30 fps in combat.
+
+The corrected build (`as49`) averaged **52.7 ms per frame, or 19.0 fps**, in a 200-second firefight on
+The Covenant. The longest frame after startup took 1.71 seconds. The earlier comparison build (`as43`)
+averaged 47.2 ms, or 21.2 fps. These are single runs with different enemy encounters. The difference
+doesn't establish a speed gain or loss. Sustaining 30 fps would require finishing each frame in 33.3 ms.
+
+We repeated the opening on the RG CubeXX with the same settings and no input. In the second 300-frame
+interval, the shader build issued about **660 draws per frame**. The build at `f36c537` (`as39b`) issued
+**266**. The audio-only comparison issued **629** and the profile-guided build issued **622**.
+Keeping the new audio and other CPU changes but restoring the previous VMX vector routines (`as43`) brought
+that count back to **626**. That isolates the regression to the vector changes or their interaction with the
+compiler. It also invalidates the earlier claim that profile-guided optimisation made the game slower.
+
+We then tested four builds, changing one part of the vector patch at a time. With normal inlining the
+count stayed at 241 draws per frame. Restoring the register accessors gave 229, and restoring the previous
+byte permutation gave 266. Only restoring integer shifts for the two partial loads (`lvlx` and `lvrx`)
+recovered the expected picture, at **622 draws per frame**. The cleaned build produces the same executable
+code as that test. It retains the new sound engine, register accessors, byte permutation and other CPU changes.
+
+The table-lookup loads passed 1,048,576 isolated pairs of unaligned reads at both optimisation levels.
+We know which change brings the scenery back. We still need to explain why those reads behave differently
+in the full game.
+
+Some shots of the sky still look too bright on multiple builds. We check the scenery and the recorded draw
+counts together. The counts alone cannot tell us that the lighting is right.
+
+[Run averages and slow frames](PERFORMANCE.md) are listed separately from the earlier walks.
+
+## 2026-12-21 — Shader, sound and game-thread changes
+
+> **Correction.** The original entry attributed the higher frame rate to the changes below. We withdrew
+> that comparison after finding missing scenery in `as39` and `as39b`. The audio tests below measure sound
+> processing separately.
 
 - **Cheaper shaders.** Shaders are the small programs the graphics chip runs for every vertex and pixel. For some
   leaves the chip can now skip transparent pixels before it fetches more textures; the vertex shaders unpack some model
@@ -34,33 +66,9 @@ the same firefight test, on a different day. Three pieces of work got it there:
   solver, a floating-point status flag, and how much stack one search uses; the reviewer found no difference in play
   with ordinary values.
 
-The measurements, each run's average in ms a frame on The Covenant (lower is faster):
-
-| Builds compared | Firefight test | The opening |
-| --- | --- | --- |
-| Before the shader work | 65.3, 57.8 | 61.9 |
-| With the shader work | 61.5, 50.9 | 58.3 |
-| Before the sound engine and game-thread work | 56.1, 51.2, 48.5 | 58.2 |
-| With them, in the same session | 41.0, 40.2, 38.3 | 35.8 |
-| The current build, in two later sessions | 40.1, 43.8, 41.7 and 46.2, 37.7, 40.0 | 35.9 and 35.7 |
-
-The first two rows were measured in one session and the next two in another, alternating the builds; the sessions
-differ in heat and in the route the autopilot takes, so compare rows only in pairs. In the second pair the newer
-build also used 22-35 MiB less memory during the fights.
-
-**Still slow: the first fight.** It still pauses while graphics programs load: in the three latest tests the longest
-frame took about a second (989-1,124 ms). Earlier traces showed about 150 program loads in one burst at about 8 ms
-each. A version that loads each level's programs early, from what it learnt on earlier visits, roughly halved the
-longest frame after a warm-up visit (514-604 ms), but it keeps more memory, and a review found ways it could leave
-parts of the picture out when memory runs short. It is not in the build; we are reworking it.
-
-**Tried and dropped:** ThinLTO with a profile of four PC play sessions, so that the compiler optimises what the game
-runs most. Firefights got slower (41.9 to 51.2 ms a frame on average) and so did the opening (35.9 to 52.8 ms). A
-likely reason: the PC never runs the handheld's ARM-only code, so the compiler treated the hottest handheld code as
-rarely used. The build stays at plain `-O2`.
-
-**In the source now:** the sound engine is `src/audio/`; the game-thread changes are `src/game_cpu.diff`, which
-`tools/patch_arm64.py` applies after its other edits.
+The sound engine is in `src/audio/`. The game-thread changes are in `src/game_cpu.diff`, applied by
+`tools/patch_arm64.py`. Preloading graphics programs to shorten the first fight's stalls is still experimental.
+It can cost enough memory to leave parts of the picture out on a busy level.
 
 ## 2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes
 
