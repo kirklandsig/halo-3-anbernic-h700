@@ -1,5 +1,39 @@
 # Performance: method and frame breakdown
 
+## December 21 rendering experiment
+
+Two matched tests with the [experimental renderer](../experiments/) averaged **29.95 rendered fps**
+and **29.89 graphics swaps per second**. The simulation averaged **29.93 ticks per second**.
+The 36 fps render cap lets a delayed frame catch up. The frame rate still varies significantly.
+
+| Run | HUD | Scene | Particles | FPS | Mean window p99 | Longest frame | Slowest 300 frames |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| cx168 | 360 | 74% | 256 | 28.44 | 61.9 ms | 1,078 ms | 22.51 fps |
+| cx169 | 360 | 67% | 208 | 30.22 | 58.8 ms | 1,298 ms | 22.61 fps |
+| cx171 | 360 | 67% | 208 | 29.69 | 58.3 ms | 539 ms | 24.72 fps |
+| cx170 | 320 | 75% | 192 | 30.56 | 58.4 ms | 669 ms | 25.43 fps |
+
+Each HUD is square. Scene scale is per axis. All four runs use the same ARM64 executable with audio,
+the normal CPU and GPU clock limits, and automatic movement and fire on The Covenant. Each run lasts
+200 seconds including loading. We omit the first 300 frames and count complete groups of 60 frames.
+The p99 figure averages each group's 99th percentile. The 300-frame comparisons slide by 60 frames
+within each run. We captured the display in separate tests.
+
+Only cx169 and cx171 share all the same settings. Dividing 9,420 frames by 314.48 seconds gives
+the combined average. **77 of 149** overlapping 300-frame stretches reached 30 fps. Counting instead
+from the 60-frame group containing the first enemy sighting in each run through the end, including
+respawns, gives 30.00 fps. The two tests logged 202 and 242 sighting messages. Several messages can
+refer to the same enemy. [Download the individual windows](../experiments/windows.csv).
+
+Frame 439 of cx169 took 1,298 ms. Setting up 100 pipelines took 697 ms and 78 texture requests
+took 137 ms. In cx171, the corresponding pipeline work took 29 ms, yet frame 435 still took
+539 ms. Reducing shader setup alone will leave a noticeable pause.
+
+The 320 trial also imposed a 128-texel texture limit. Its route produced 165 sighting messages.
+It is difficult to attribute a small advantage to the settings with that change in workload.
+An earlier 240×240 speed test averaged 30.35 fps across two runs but lost HUD clarity and terrain
+shading. The regular 360×360 results below use different graphics settings.
+
 ## Combat benchmarks through December 21, 2026
 
 **December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of

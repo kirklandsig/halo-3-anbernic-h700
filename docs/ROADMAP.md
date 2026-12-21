@@ -4,6 +4,11 @@ The goal is a PortMaster package for Allwinner H700 handhelds that sustains 30 f
 
 ## Combat performance
 
+The [experimental renderer](../experiments/) averaged 29.95 fps in two fights at reduced
+scene resolution with a 360×360 HUD. Sustained performance is still the goal. The slowest
+300 frames averaged 22.61 fps. The next checks are the first-fight stall, weapon lighting in
+shadow and readability in other levels.
+
 The [CubeXX tests](PERFORMANCE.md) put full-scene firefights on The Covenant at about 18–21 fps.
 In one run of the corrected build, four of 48 windows reported 30.0 fps. The rest fell short.
 The next priorities are reducing the cost of submitting geometry and switching render targets, and

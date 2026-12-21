@@ -10,6 +10,8 @@ are under the upstream project's licence, reproduced in UPSTREAM_LICENSE:
 
     Copyright (c) 2026 Aaron Summers, MIT License (Amended)
 
+experiments/renderer.diff includes changes to the same upstream source and excerpts under UPSTREAM_LICENSE.
+
 src/game_cpu.diff changes files of the upstream decompilation, and src/audio/ replaces sound files that
 tools/patch_arm64.py produces from it: both are under the upstream project's licence as well.
 

@@ -6,6 +6,28 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-21 — Keeping a clearer HUD near 30 fps
+
+Two 240×240 firefight tests averaged 30.35 fps, but small text and ground lighting suffered.
+We kept a 360×360 HUD, drew the scene at 67% per axis and restored the ambient and vertical
+components of the terrain lightmaps. In two runs that averaged **29.95 fps**. The weapon can
+still look dark in shade. The first firefight can still pause for more than a second.
+
+The renderer now reuses shader constants and 16-bit indices, preloads known programs where
+memory permits, and delivers the camera brightness reading one update later. The two runs had
+the same program and settings. Their routes differed. We kept screenshots separate from timing.
+
+[Frame times and method](PERFORMANCE.md) · [Source diff and settings](../experiments/)
+
+| Plasma fire and weapon in shade | Shield effect and lit terrain |
+| --- | --- |
+| ![Weapon in shade and plasma in the trees](screenshots/covenant-balanced-78.png) | ![Blue shield, sunlight, weapon and radar](screenshots/covenant-balanced-93.png) |
+
+The two images are separate 720×720 display captures with the same preset. Fine branches
+and distant text still lose detail at this scene resolution.
+
+---
+
 ## 2026-12-21 — Correction after checking the picture
 
 **December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of

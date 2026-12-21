@@ -16,6 +16,11 @@ Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-por
 **Work in progress on the RG CubeXX.** Gameplay renders at `360x360` and scales 2× to the screen. Menus and
 the pause screen run at `720x720`. Controls, rumble, audio and `MENU + START` to quit work on the handheld.
 
+**December 21 rendering experiment.** Two 200-second runs on The Covenant averaged **29.95 fps**
+across 9,420 measured frames. They used a 360×360 HUD, a roughly 241×241 scene, simpler lighting
+and shorter scenery ranges. The slowest 300 frames averaged **22.61 fps**. The regular preset still
+uses the full 360×360 scene. [Results](docs/PERFORMANCE.md) · [Optional source patch](experiments/)
+
 **December 21 correction.** The earlier 22–26 fps result came from a build that left scenery out of
 The Covenant. Six firefight runs with the scene intact averaged **48.5–56.1 ms per frame** (about **18–21 fps**).
 The opening cinematic averaged **52.8–58.2 ms** (about **17–19 fps**). We still aim for 30 fps in combat.
@@ -49,6 +54,10 @@ doesn't establish a speed gain or loss. Sustaining 30 fps would require finishin
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-21 — Approaching 30 fps with a separate rendering preset.** The two timed runs
+averaged 30.22 and 29.69 fps. Sun and shade are back on the ground, while bump detail and
+some distant scenery are reduced. [How the preset works](experiments/) · [Devlog](docs/DEVLOG.md)
 
 **2026-12-21 — Missing scenery in the faster build.** We withdrew the earlier benchmark after repeating the
 opening with five builds and checking the screen captures. Restoring the integer shifts in two unaligned
@@ -302,9 +311,10 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 ## FAQ
 
 **Can the Anbernic RG35XX, RG40XX or RG CubeXX run Halo 3?**
-Yes. On the RG CubeXX, quiet walks through Sierra 117 and Valhalla can reach 30 fps. The recent
-firefight runs on The Covenant average about **18–21 fps** with the scenery present. Other H700 models
-still need testing. The port is in development.
+Yes. On the RG CubeXX, quiet walks through Sierra 117 and Valhalla can reach 30 fps. On The Covenant,
+the regular 360×360 runs averaged **18–21 fps**. An experimental lower-resolution scene with
+a 360×360 HUD averaged **29.95 fps** in two tests. Heavy fights still dip into the 20s. Other
+H700 models still need testing. The port is in development.
 
 **Is this Xbox 360 emulation (Xenia)?**
 No. Xenia needs a desktop GPU and an x86 PC. This is the decompiled game, compiled natively for ARM64.

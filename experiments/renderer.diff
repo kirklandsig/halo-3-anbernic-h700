@@ -1,0 +1,2134 @@
+--- a/port/shaders/shader_pack.cpp
++++ b/port/shaders/shader_pack.cpp
+@@ -82,6 +82,7 @@
+     const s_shader_pack_file_header_v3 *xheader;
+     uint32_t module_format; // SHADER_PACK_MODULE_FORMAT_SPIRV, or _DXIL (version 4: s_shader_pack_file_header_v4)
+     uint32_t point_gs_module, root_signature_module; // version 4's, else SHADER_PACK_NOT_FOUND
++    uint32_t references;
+     bool mapped; // data is a mapping of the file (read_file), not a heap block
+     const s_shader_pack_file_glsl_module *glsl_modules; // version 5: a record per module, and their units
+     const s_shader_pack_file_glsl_unit *glsl_units;
+@@ -534,6 +535,7 @@
+     pack->data = data;
+     pack->size = size;
+     pack->mapped = mapped;
++    pack->references = 1;
+     if (!validate(pack)) {
+         release_data(data, size, mapped);
+         free(pack);
+@@ -724,8 +726,15 @@
+     return open_owned(copy, size, false);
+ }
+
++extern "C" void shader_pack_retain(s_shader_pack *pack)
++{
++    __atomic_add_fetch(&pack->references, 1u, __ATOMIC_RELAXED);
++}
++
+ void shader_pack_close(s_shader_pack *pack)
+ {
++    if (pack && __atomic_sub_fetch(&pack->references, 1u, __ATOMIC_ACQ_REL))
++        return;
+     if (!pack)
+         return;
+     for (uint32_t i = 0; i < pack->header->module_count; ++i)
+--- a/tu/blamlibxbox/main.cpp
++++ b/tu/blamlibxbox/main.cpp
+@@ -2757,6 +2757,7 @@
+ }
+ #if !defined(_XBOX) || defined(__clang__)
+ extern "C" void port_write_error(const char *text);
++extern "C" void port_gles_scenario(const char *path);
+ static struct {
+     int enabled; // -1: not read yet
+     LONGLONG frequency, window_start, update, body;
+@@ -2781,6 +2782,7 @@
+ void main_loop_body()
+ {
+ #if !defined(_XBOX) || defined(__clang__)
++    port_gles_scenario(main_game_globals.scenario_path);
+     if (g_tick_stats.enabled < 0) {
+         const char *value = getenv("HALO3_TICK_STATS");
+         LARGE_INTEGER frequency;
+--- a/port/sdk/d3d/gles_backend.cpp
++++ b/port/sdk/d3d/gles_backend.cpp
+@@ -32,11 +32,13 @@
+
+ #include <dirent.h>
+ #include <errno.h>
++#include <fcntl.h>
+ #include <malloc.h>
+ #include <pthread.h>
+ #if defined(__aarch64__)
+ #include <arm_neon.h>
+ #endif
++#include <sys/file.h>
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <sched.h>
+@@ -44,8 +46,11 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <strings.h>
+ #include <time.h>
+ #include <unistd.h>
++
++extern "C" void shader_pack_retain(s_shader_pack *pack);
+
+ #ifndef SHADER_PACK_MODULE_FORMAT_GLSL
+ #define SHADER_PACK_MODULE_FORMAT_GLSL 0x4c534c47u /* "GLSL": GLSL ES 3.2 text and metadata (version 5) */
+@@ -840,6 +845,9 @@
+ // A pack module (version 5: GLSL ES text, its record and units).
+ struct s_shader {
+     uint32_t module_index;
++    bool listed_pack;         // the pack opened programs.list for append, even if a queued compile runs after release
++    bool retired;             // belongs to a previous pack, independent of GLSL availability
++    s_shader *retired_next;
+     s_shader_pack *pack;      // its text is decompressed while it compiles only (NULL: a module this backend cannot
+                               // compile, as a SPIR-V pack's)
+     s_shader_pack_file_glsl_module record;
+@@ -941,14 +949,16 @@
+     s_attribute_binding attributes[k_attributes];
+     uint32_t ubo_mask;        // active UBO binding slots (glGetActiveUniformBlockiv), ~0u if unknown
+     uint32_t memexport;       // binds the export buffers at storage bindings 0-3
++    uint32_t list_slot;       // one-based, valid only in this pack generation
+     uint32_t ready;           // linked (or failed): set once by the thread that links it
++    mutable uint64_t used_on; // recording thread, avoid locking for every draw
+     uint32_t variant;         // k_variant_*
+     s_vspec *spec;            // its vertex elements as constants (HALO3_GLES_VERTEX_SPEC), or NULL
+     s_program *spec_program;  // the specialization of this program for the last draw's vertex declaration
+     const uint8_t *spec_fetch; // ... read from this XeVertexFetch block
+     uint32_t spec_frame;      // ... in this frame (frame_serial)
+     uint32_t spec_vf_gen;     // ... or this frontend vf_gen (when XeVertexFetch ring upload is skipped)
+-    uint32_t deferred;        // 1: not linked yet (linked at its first draw without a specialization)
++    uint32_t deferred;        // 1: generic fallback, linked at the first draw without a specialization
+     uint32_t compiling;       // 1: queued for the compile thread (cleared when it is done, linked or not)
+     s_compile_options options; // program_defines' choices for compile()
+     uint32_t connected;       // the interpolants (bit n: xe_l<n>) linked between the stages (program_defines)
+@@ -992,6 +1002,7 @@
+     uint32_t variant;
+     s_vspec spec;
+ };
++const uint32_t k_map_limit = 512;
+
+ // What a pipeline's program variant changes in the state it draws with (apply_overrides): the frontend binds most
+ // pipelines with the draw's own state, so these apply at every bind, not only to the creation-time copy.
+@@ -1174,8 +1185,6 @@
+     int32_t last_attr_voff;
+     uint32_t last_attr_stream_mask;
+     uint64_t last_attr_streams[k_attributes];
+-    const s_program *last_tex_program;
+-    const s_group *last_tex_group;
+ };
+ const uint64_t k_dummy_serial = 1ull << 62;
+ const uint64_t k_buffer_texture_serial = 1ull << 61; // a unit holding its texture buffer (g->buffer_textures)
+@@ -1458,9 +1467,15 @@
+     char dump_sources[256];        // HALO3_GLES_DUMP_SOURCES: the directory compile() writes each stage's text to
+
+     // shaders
++    pthread_mutex_t module_lock;  // serialize first access, level changes and pack release
++    s_shader_pack *active_pack;
+     s_shader **modules;
++    s_shader *retired_modules;    // pipeline metadata can outlive the pack
+     uint32_t module_count;
+     s_program *programs;
++    s_program *preloads;          // private to the loader until a full-key match (module_lock)
++    bool retire_preloads;         // no context at pack release, delete before the next batch
++    uint32_t linking;             // demand links in progress outside module_lock
+     uint32_t spirv_test;
+
+     // fallbacks for unbound texture bindings, by target
+@@ -1494,6 +1509,7 @@
+     bool mediump_varyings;             // HALO3_GLES_MEDIUMP_VARYINGS=1: material programs' interpolants (compile())
+     bool handheld_albedo;              // HALO3_GLES_HANDHELD_ALBEDO=1: albedo pass without normals (k_variant_no_normal)
+     uint32_t mesh_normals;             // HALO3_GLES_MESH_NORMALS bits: 1 terrain, 2 skinned
++    bool mesh_lighting;                // Optional interpolated tangent-frame normals with SH and probe lighting
+     bool handheld_equal;               // HALO3_GLES_HANDHELD_EQUAL=1: k_override_depth_equal
+     uint8_t compute_modules[k_module_bits / 8];  // HALO3_GLES_COMPUTE_LIST: compute modules made under NO_COMPUTE
+     uint8_t equal_vs_modules[k_module_bits / 8]; // HALO3_GLES_HANDHELD_EQUAL_LIST: ... only with these vertex shaders
+@@ -1543,6 +1559,7 @@
+     bool handheld_keep_env;            // HALO3_GLES_HANDHELD_KEEP_ENV=1: env-mapped probe-lit objects keep their lighting
+     uint32_t handheld_keep_flat;       // HALO3_GLES_HANDHELD_KEEP_FLAT (KB, 0 off): see handheld_inputs
+     float handheld_relief;             // HALO3_GLES_HANDHELD_RELIEF: the bump term's share of a lightmapped surface's light
++    float probe_fill;
+     float handheld_floor;              // HALO3_GLES_HANDHELD_FLOOR: a probe-lit object's light at least this x its L0
+     float handheld_spec;               // HALO3_GLES_HANDHELD_SPEC: a probe-lit object's highlight strength
+     bool handheld_opt;                // HALO3_GLES_HANDHELD_OPT=1: guarded degamma + SH .x-only VS outputs
+@@ -1566,8 +1583,13 @@
+     s_compile_queue compile;           // ... else on the compile thread (queue_compile)
+     char driver[256];                 // GL_RENDERER and GL_VERSION (program binary cache keys)
+     char cache_dir[512];               // the program binary cache, empty: none
+-    FILE *program_list;                // <cache_dir>/programs.list, open to add to (0: none)
+-    s_array<s_listed> listed;          // its programs
++    FILE *program_list;                // as38's append-only compile list, or NULL
++    s_array<s_listed> listed;
++    FILE *level_writer;                // exclusive writer for level snapshots only
++    uint32_t pack_crc, preload_mb, map_known, map_seen;
++    uint32_t map_slots[k_map_limit];   // previously selected declarations, in order of first request
++    uint64_t map_key, map_generation;
++    bool level_confirmed, map_dirty, map_read;
+     uint32_t compile_min_mb;           // HALO3_GLES_COMPILE_MIN_MB: in game, compile only with this much available
+     uint32_t single_level_max;         // HALO3_GLES_SINGLE_LEVEL_MAX (image_shrink)
+     bool allocator_reports;            // HALO3_GLES_MEMORY=1
+@@ -1934,7 +1956,6 @@
+     g->vao = 0;
+     g->shadow.valid = false;
+     g->shadow.last_attr_program = 0;
+-    g->shadow.last_tex_group = 0;
+ }
+
+ void draw_held(s_gles *g);
+@@ -2173,7 +2194,6 @@
+ {
+     if (on_cmd_thread(g)) {
+         g->shadow.texture[g->shadow.active_unit] = 0;
+-        g->shadow.last_tex_group = 0;
+     }
+ }
+
+@@ -2237,11 +2257,14 @@
+     }
+ }
+
+-void apply_stencil_face(GLenum face, const s_gpu_stencil_face &f)
+-{
+-    g_gl.glStencilFuncSeparate(face, gl_compare(f.compare_op), (GLint)f.reference, f.compare_mask);
+-    g_gl.glStencilOpSeparate(face, gl_stencil_op(f.fail_op), gl_stencil_op(f.depth_fail_op), gl_stencil_op(f.pass_op));
+-    g_gl.glStencilMaskSeparate(face, f.write_mask);
++void apply_stencil_face(GLenum face, const s_gpu_stencil_face &o, const s_gpu_stencil_face &f, bool all)
++{
++    if (all || o.compare_op != f.compare_op || o.reference != f.reference || o.compare_mask != f.compare_mask)
++        g_gl.glStencilFuncSeparate(face, gl_compare(f.compare_op), (GLint)f.reference, f.compare_mask);
++    if (all || o.fail_op != f.fail_op || o.depth_fail_op != f.depth_fail_op || o.pass_op != f.pass_op)
++        g_gl.glStencilOpSeparate(face, gl_stencil_op(f.fail_op), gl_stencil_op(f.depth_fail_op), gl_stencil_op(f.pass_op));
++    if (all || o.write_mask != f.write_mask)
++        g_gl.glStencilMaskSeparate(face, f.write_mask);
+ }
+
+ void enable(GLenum cap, bool on)
+@@ -2260,32 +2283,40 @@
+     const bool all = !sh.valid;
+     if (!all && g->fast_binds && memcmp(&o, &n, sizeof(n)) == 0)
+         return;
+-    if (all || o.cull_mode != n.cull_mode) {
++    if (all || (o.cull_mode == k_gpu_cull_none) != (n.cull_mode == k_gpu_cull_none))
+         enable(GL_CULL_FACE, n.cull_mode != k_gpu_cull_none);
+-        if (n.cull_mode != k_gpu_cull_none)
+-            g_gl.glCullFace(n.cull_mode == k_gpu_cull_front ? GL_FRONT : GL_BACK);
+-    }
++    if (n.cull_mode != k_gpu_cull_none && (all || o.cull_mode != n.cull_mode))
++        g_gl.glCullFace(n.cull_mode == k_gpu_cull_front ? GL_FRONT : GL_BACK);
+     // the vertex shaders flip y (D3D's row order in GL's window space), which mirrors the winding: D3D's clockwise
+     // front faces are GL's counter-clockwise ones
+     if (all || o.front_face != n.front_face)
+         g_gl.glFrontFace(n.front_face == k_gpu_front_face_clockwise ? GL_CCW : GL_CW);
+-    if (all || o.depth_test != n.depth_test || o.depth_write != n.depth_write || o.depth_compare != n.depth_compare) {
+-        // GL writes depth only with its test on: a write without a test is a test that always passes
+-        enable(GL_DEPTH_TEST, n.depth_test != 0 || n.depth_write != 0);
++    // A clear sets the mask but leaves the test alone (depth_write == 2). A helper can
++    // disable the test without setting the mask. Restore both parameters on re-enable.
++    const bool depth = n.depth_test || n.depth_write, was_depth = o.depth_test || o.depth_write;
++    const bool reset_depth = all || o.depth_write == 2 || depth != was_depth;
++    if (reset_depth)
++        enable(GL_DEPTH_TEST, depth);
++    if (depth && (reset_depth || o.depth_test != n.depth_test || o.depth_compare != n.depth_compare))
+         g_gl.glDepthFunc(n.depth_test != 0 ? gl_compare(n.depth_compare) : gl_compare(k_gpu_compare_always));
++    if (depth && (reset_depth || o.depth_write != n.depth_write))
+         g_gl.glDepthMask(n.depth_write != 0 ? GL_TRUE : GL_FALSE);
+-    }
+-    if (all || o.depth_bias_enable != n.depth_bias_enable || o.depth_bias_constant != n.depth_bias_constant ||
+-        o.depth_bias_slope != n.depth_bias_slope) {
++    if (all || o.depth_bias_enable != n.depth_bias_enable)
+         enable(GL_POLYGON_OFFSET_FILL, n.depth_bias_enable != 0);
+-        if (n.depth_bias_enable)
+-            g_gl.glPolygonOffset(n.depth_bias_slope, n.depth_bias_constant);
+-    }
+-    if (all || o.stencil_test != n.stencil_test || memcmp(&o.stencil_front, &n.stencil_front, sizeof(n.stencil_front)) ||
+-        memcmp(&o.stencil_back, &n.stencil_back, sizeof(n.stencil_back))) {
++    if (n.depth_bias_enable && (all || !o.depth_bias_enable || o.depth_bias_constant != n.depth_bias_constant ||
++                                o.depth_bias_slope != n.depth_bias_slope))
++        g_gl.glPolygonOffset(n.depth_bias_slope, n.depth_bias_constant);
++    if (all || o.stencil_test != n.stencil_test)
+         enable(GL_STENCIL_TEST, n.stencil_test != 0);
+-        apply_stencil_face(GL_FRONT, n.stencil_front);
+-        apply_stencil_face(GL_BACK, n.stencil_back);
++    if (n.stencil_test) {
++        const bool reset = all || !o.stencil_test;
++        if (memcmp(&n.stencil_front, &n.stencil_back, sizeof(n.stencil_front)) == 0 &&
++            (reset || memcmp(&o.stencil_front, &o.stencil_back, sizeof(o.stencil_front)) == 0)) {
++            apply_stencil_face(GL_FRONT_AND_BACK, o.stencil_front, n.stencil_front, reset);
++        } else {
++            apply_stencil_face(GL_FRONT, o.stencil_front, n.stencil_front, reset);
++            apply_stencil_face(GL_BACK, o.stencil_back, n.stencil_back, reset);
++        }
+     }
+     if (all || o.alpha_to_coverage != n.alpha_to_coverage)
+         enable(GL_SAMPLE_ALPHA_TO_COVERAGE, n.alpha_to_coverage != 0);
+@@ -2294,16 +2325,21 @@
+         const s_gpu_blend_attachment &p = o.blend[i];
+         if (!all && memcmp(&b, &p, sizeof(b)) == 0)
+             continue;
+-        if (b.enable) {
+-            g_gl.glEnablei(GL_BLEND, i);
++        if (all || b.enable != p.enable) {
++            if (b.enable)
++                g_gl.glEnablei(GL_BLEND, i);
++            else
++                g_gl.glDisablei(GL_BLEND, i);
++        }
++        if (b.enable && (all || !p.enable || b.src_color != p.src_color || b.dst_color != p.dst_color ||
++                         b.src_alpha != p.src_alpha || b.dst_alpha != p.dst_alpha))
+             g_gl.glBlendFuncSeparatei(i, gl_blend_factor(b.src_color), gl_blend_factor(b.dst_color),
+                                       gl_blend_factor(b.src_alpha), gl_blend_factor(b.dst_alpha));
++        if (b.enable && (all || !p.enable || b.color_op != p.color_op || b.alpha_op != p.alpha_op))
+             g_gl.glBlendEquationSeparatei(i, gl_blend_op(b.color_op), gl_blend_op(b.alpha_op));
+-        } else {
+-            g_gl.glDisablei(GL_BLEND, i);
+-        }
+-        g_gl.glColorMaski(i, (b.write_mask & GPU_COLOR_WRITE_R) != 0, (b.write_mask & GPU_COLOR_WRITE_G) != 0,
+-                          (b.write_mask & GPU_COLOR_WRITE_B) != 0, (b.write_mask & GPU_COLOR_WRITE_A) != 0);
++        if (all || b.write_mask != p.write_mask)
++            g_gl.glColorMaski(i, (b.write_mask & GPU_COLOR_WRITE_R) != 0, (b.write_mask & GPU_COLOR_WRITE_G) != 0,
++                              (b.write_mask & GPU_COLOR_WRITE_B) != 0, (b.write_mask & GPU_COLOR_WRITE_A) != 0);
+     }
+     if (all || memcmp(o.blend_constants, n.blend_constants, sizeof(n.blend_constants)) != 0)
+         g_gl.glBlendColor(n.blend_constants[0], n.blend_constants[1], n.blend_constants[2], n.blend_constants[3]);
+@@ -3186,6 +3222,23 @@
+     return (uint32_t)(kb / 1024);
+ }
+
++void discard_preloads(s_gles *g, const char *reason);
++
++// Start returning unused names while still well above the highest quality
++// boundary. The renderer always uses the kernel reading, never a credit for
++// estimated driver bytes. A zero reading also ends speculation.
++uint32_t texture_available_mb(s_gles *g)
++{
++    s_lock modules(&g->module_lock);
++    uint32_t mb = memory_available_mb();
++    const uint32_t top = g->texture_max_auto == 2 ? g->texture_auto_mb : 450u;
++    if (g->preloads && (mb <= top || mb - top <= 16)) {
++        discard_preloads(g, "texture headroom");
++        mb = memory_available_mb();
++    }
++    return mb;
++}
++
+ // A new texture's size cap (HALO3_GLES_TEXTURE_MAX): fixed, or (=auto) by the memory available when it loads - the
+ // texture size costs no frame time on the Mali-G31, only memory (512 in the jungle left 218 MB; 256 in The
+ // Covenant 73 MB, 128 there 90): 512 while more than 450 MB are free, 256 above 250 MB, else 128 (350 / 200 left
+@@ -3203,7 +3256,7 @@
+     }
+     const uint32_t stride = g->texture_max_auto == 2 ? 16u : 32u;
+     if (g->texture_cap_checks++ % stride == 0) {
+-        const uint32_t available = memory_available_mb();
++        const uint32_t available = texture_available_mb(g);
+         uint32_t cap;
+         if (g->texture_max_auto == 2)
+             cap = available == 0 ? 256u : available > g->texture_auto_mb ? 256u : 128u;
+@@ -3726,7 +3779,10 @@
+ }
+
+ void open_program_list(s_gles *g, s_shader_pack *pack);
+-void warm_programs(s_gles *g, s_shader_pack *pack);
++void close_program_list(s_gles *g);
++void open_level(s_gles *g);
++void preload_programs(s_gles *g);
++void warm_programs(s_gles *g);
+
+ // Mark pixel shaders that read the PWL-encoded bloom source under HALO3_PWL_SHARE=1 so HALO3_GLES_NO_SHADER_DEGAMMA=2
+ // leaves their xe_pwl_gamma_to_linear intact while stripping it from all other post-processing and HUD shaders.
+@@ -3750,32 +3806,44 @@
+     }
+ }
+
++// The module lock covers construction and the private recursive lookups during warm-up.
++// gl_enter and sync_worker may wait for the GL thread, so do not hold g->lock here.
++s_shader *pack_module(s_gles *g, s_shader_pack *pack, uint32_t module_index)
++{
++    if (pack != g->active_pack || module_index >= g->module_count)
++        return 0;
++    if (g->modules[module_index] != 0)
++        return g->modules[module_index];
++    s_shader *shader = (s_shader *)calloc(1, sizeof(s_shader));
++    if (shader == 0)
++        return 0;
++    shader->module_index = module_index;
++    shader->listed_pack = g->program_list != 0;
++    if (!parse_module(g, pack, module_index, shader)) {
++        free(shader);
++        return 0;
++    }
++    return g->modules[module_index] = shader;
++}
++
+ gpu_shader op_pack_xenos_module(s_gpu_backend *gpu, s_shader_pack *pack, uint32_t module_index)
+ {
+     s_gles *g = self_of(gpu);
++    s_lock modules(&g->module_lock);
+     if (g->modules == 0) {
+-        g->module_count = shader_pack_module_count(pack);
+-        g->modules = (s_shader **)calloc(g->module_count != 0 ? g->module_count : 1u, sizeof(s_shader *));
+-        if (g->modules == 0)
++        const uint32_t count = shader_pack_module_count(pack);
++        g->modules = (s_shader **)calloc(count ? count : 1u, sizeof(s_shader *));
++        if (!g->modules)
+             return GPU_NULL_HANDLE;
++        g->module_count = count;
++        g->active_pack = pack;
+         scan_pwl_reader_modules(g, pack);
+         open_program_list(g, pack);
+-        warm_programs(g, pack);
+-    }
+-    if (module_index >= g->module_count)
+-        return GPU_NULL_HANDLE;
+-    if (g->modules[module_index] != 0)
+-        return (gpu_shader)g->modules[module_index];
+-    s_shader *shader = (s_shader *)calloc(1, sizeof(s_shader));
+-    if (shader == 0)
+-        return GPU_NULL_HANDLE;
+-    shader->module_index = module_index;
+-    if (!parse_module(g, pack, module_index, shader)) {
+-        free(shader);
+-        return GPU_NULL_HANDLE;
+-    }
+-    g->modules[module_index] = shader;
+-    return (gpu_shader)shader;
++        warm_programs(g);
++        open_level(g);
++        preload_programs(g);
++    }
++    return (gpu_shader)pack_module(g, pack, module_index);
+ }
+
+ void free_program(s_program *program)
+@@ -3786,16 +3854,67 @@
+     free(program);
+ }
+
+-void op_pack_release(s_gpu_backend *gpu)
+-{
+-    s_gles *g = self_of(gpu);
+-    s_lock lock(&g->lock);
++// A current context and module_lock are required. Wait for queued deletes
++// and the driver before returning freed heap pages to the kernel.
++void discard_preloads(s_gles *g, const char *reason)
++{
++    if (!g->preloads)
++        return;
++    uint32_t count = 0;
++    auto drop = [&] {
++        while (g->preloads) {
++            s_program *p = g->preloads;
++            g->preloads = p->next;
++            free_program(p);
++            count++;
++        }
++        g_gl.glFinish();
++    };
++    gles_thread_run(drop);
++    malloc_trim(0);
++    g->retire_preloads = false;
++    log_text("released %u unused preloads (%s), %u MB available\n", count, reason, memory_available_mb());
++}
++
++void release_modules(s_gles *g)
++{
++    // Programs live until backend destruction. Keep the stages they reference,
++    // including unsupported stages, and their sources for queued and lazy links.
++    // A later pack must never reuse an address still in a program key.
++    for (s_program *p = g->programs; p; p = p->next) {
++        s_shader *stages[] = { p->vertex, p->geometry, p->fragment, p->compute, p->albedo };
++        for (s_shader *s : stages) {
++            if (!s || s->retired)
++                continue;
++            g->modules[s->module_index] = 0;
++            s->retired = true;
++            if (s->pack)
++                shader_pack_retain(s->pack);
++            s->retired_next = g->retired_modules;
++            g->retired_modules = s;
++        }
++    }
+     for (uint32_t i = 0; i < g->module_count; i++)
+         free(g->modules[i]);
+     free(g->modules);
++    g->active_pack = 0;
+     g->modules = 0;
+     g->module_count = 0;
+-    // programs stay: pipelines made from them may outlive the pack (their shaders are not read again)
++    close_program_list(g);
++}
++
++void op_pack_release(s_gpu_backend *gpu)
++{
++    s_gles *g = self_of(gpu);
++    s_lock modules(&g->module_lock);
++    if (g->preloads) {
++        if (gl_enter(g))
++            discard_preloads(g, "pack release");
++        else
++            g->retire_preloads = true;
++    }
++    s_lock lock(&g->lock);
++    release_modules(g);
+ }
+
+ s_gpu_pipeline *op_pack_graphics_pipeline(s_gpu_backend *, s_shader_pack *, uint32_t, uint32_t,
+@@ -4219,7 +4338,20 @@
+     char lm12[900], lm13[900], c12[96], c13[96];
+     const bool lm_sh_ok = lm_sh && use_bump && lightmap != 0 && lm_fetch(12, lm12, sizeof(lm12), c12, sizeof(c12)) &&
+                           lm_fetch(13, lm13, sizeof(lm13), c13, sizeof(c13)) && strcmp(c12, c13) == 0;
+-    if (lm_sh_ok) {
++    if (!bump && lm_sh && lightmap == 12u &&
++        lm_fetch(12, lm12, sizeof(lm12), c12, sizeof(c12))) {
++        snprintf(lm_funcs, sizeof(lm_funcs), "%s", lm12);
++        const int n = snprintf(light, sizeof(light),
++            "\tvec3 lmc = %s;\n"
++            "\tfloat s12 = uintBitsToFloat(xe_fetch_derived[12].y);\n"
++            "\tvec4 a0 = xe_lm12(lmc, 0.0), a1 = xe_lm12(lmc, 1.0);\n"
++            "\tvec4 a4 = xe_lm12(lmc, 4.0), a5 = xe_lm12(lmc, 5.0);\n"
++            "\tvec3 L0 = (xe_c_ps[210].x * s12 * s12) * (a0.w * a1.w) * ((a0.xyz + a1.xyz) * (2.0 * s12) - 2.0);\n"
++            "\tvec3 LZ = (xe_c_ps[210].z * s12 * s12) * (a4.w * a5.w) * ((a4.xyz + a5.xyz) * (2.0 * s12) - 2.0);\n"
++            "\tvec3 light = max(0.282095 * L0 + 0.217157 * LZ, vec3(0.0));\n"
++            "\tfloat spec_k = 0.0;\n", c12);
++        if (n <= 0 || (size_t)n >= sizeof(light)) return false;
++    } else if (lm_sh_ok) {
+         snprintf(lm_funcs, sizeof(lm_funcs), "%s%s", lm12, lm13);
+         const int n = snprintf(light, sizeof(light),
+             "\tvec3 lmc = %s;\n%s"
+@@ -4320,7 +4452,10 @@
+                      "dot(nc, xe_c_ps[7].xyz)) - 0.429043 * (vec3(dot(nn, xe_c_ps[8].xyz), dot(nn, xe_c_ps[9].xyz), "
+                      "dot(nn, xe_c_ps[10].xyz)) + 0.333333 * vec3(xe_c_ps[8].w, xe_c_ps[9].w, xe_c_ps[10].w));\n"
+                      "\tvec3 light = max(irr, sh0 * XE_HANDHELD_FLOOR) * XE_HANDHELD_PROBE;\n"
+-                     : "\tvec3 light = 0.886 * xe_c_ps[1].xyz * XE_HANDHELD_PROBE;\n",
++                     : "\tvec3 light = 0.886 * xe_c_ps[1].xyz * XE_HANDHELD_PROBE;\n"
++                       "#ifdef XE_HANDHELD_FILL\n"
++                       "\tlight += vec3(max(0.0, XE_HANDHELD_FILL - dot(light, vec3(0.10,0.34,0.06))));\n"
++                       "#endif\n",
+                      prt_k,
+                      use_bump ?
+                      "\tvec3 Ld = -(0.2126 * xe_c_ps[2].xyz + 0.7152 * xe_c_ps[3].xyz + 0.0722 * xe_c_ps[4].xyz);\n"
+@@ -5924,18 +6059,22 @@
+     return shader;
+ }
+
+-// The process's resident memory (MB), from /proc/self/statm.
+-uint32_t rss_mb()
+-{
++// Zero means unknown and stops speculative work. statm counts host pages.
++uint64_t rss_bytes()
++{
++    const long page = sysconf(_SC_PAGESIZE);
++    if (page <= 0)
++        return 0;
+     FILE *f = fopen("/proc/self/statm", "r");
++    if (!f)
++        return 0;
+     unsigned long size = 0, resident = 0;
+-    if (f != 0) {
+-        if (fscanf(f, "%lu %lu", &size, &resident) != 2)
+-            resident = 0;
+-        fclose(f);
+-    }
+-    return (uint32_t)(resident * 4096ul >> 20);
+-}
++    const bool ok = fscanf(f, "%lu %lu", &size, &resident) == 2;
++    fclose(f);
++    return ok && resident <= ~0ull / (uint64_t)page ? resident * (uint64_t)page : 0;
++}
++
++uint32_t rss_mb() { return (uint32_t)(rss_bytes() >> 20); }
+
+ // ---- the program binary cache ----
+ // Linked programs are saved as the driver's binaries (OES_get_program_binary) in HALO3_GLES_PROGRAM_CACHE, else
+@@ -6295,6 +6434,8 @@
+             defines->add("#define XE_HANDHELD_PROBE %.4f\n#define XE_HANDHELD_FLOOR %.4f\n"
+                          "#define XE_HANDHELD_SPEC %.4f\n",
+                          g->handheld_probe, g->handheld_floor, g->handheld_spec);
++            if (!g->handheld_bump && g->probe_fill > 0.0f)
++                defines->add("#define XE_HANDHELD_FILL %.4f\n", g->probe_fill);
+             if (module_bit(g->prt_modules, p->fragment)) {
+                 options.handheld_prt = true;
+                 defines->add("#define XE_HANDHELD_PRT 1\n");
+@@ -6303,6 +6444,10 @@
+         defines->add("#define XE_HANDHELD_LIGHTING %u\n#define XE_HANDHELD_REVISION %u\n"
+                      "#define XE_HANDHELD_SH_SCALE %.4f\n#define XE_HANDHELD_AMBIENT %.4f\n",
+                      options.handheld_lightmap, k_handheld_revision, g->handheld_sh_scale, g->handheld_ambient);
++        if (options.handheld_lightmap == 12u && g->handheld_lm_sh && !g->handheld_bump) {
++            options.handheld_lm_sh = true;
++            defines->add("#define XE_HANDHELD_LM_VERTICAL 1\n");
++        }
+         if (options.handheld_lightmap != 0)
+             defines->add("#define XE_HANDHELD_RELIEF %.4f\n", g->handheld_relief);
+         if (g->handheld_opt) {
+@@ -6473,7 +6618,7 @@
+     const uint32_t fragment_module = fragment != 0 ? fragment->module_index : 0u;
+     const char *skip = fail_path[0] != 0 && file_exists(fail_path) ? "it did not compile before" : 0;
+     uint32_t available = 0;
+-    if (skip == 0 && !warming && g->program_list != 0 && g->compile_min_mb != 0 &&
++    if (skip == 0 && !warming && (compute ? compute : vertex)->listed_pack && g->compile_min_mb != 0 &&
+         (available = available_mb()) < g->compile_min_mb)
+         skip = "too little memory to compile it now: the next start compiles it";
+     if (skip != 0) {
+@@ -6711,50 +6856,122 @@
+ bool same_spec(const s_vspec *a, const s_vspec *b)
+ {
+     const bool none_a = a == 0 || a->mask == 0, none_b = b == 0 || b->mask == 0;
+-    return none_a || none_b ? none_a == none_b : a->hash == b->hash && memcmp(a, b, sizeof(*a)) == 0;
+-}
+-
+-bool is_listed(const s_gles *g, const s_listed &entry)
+-{
+-    for (uint32_t i = 0; i < g->listed.count; i++)
+-        if (memcmp(g->listed.items[i].modules, entry.modules, sizeof(entry.modules)) == 0 &&
+-            g->listed.items[i].variant == entry.variant && same_spec(&g->listed.items[i].spec, &entry.spec))
+-            return true;
+-    return false;
+-}
+-
+-// Adds a program to the list (g->lock held).
+-void list_program(s_gles *g, const s_program *p)
+-{
+-    static s_listed entry; // (g->lock held; s_vspec is large)
+-    memset(&entry, 0, sizeof(entry));
+-    const uint32_t modules[4] = { module_of(p->vertex), module_of(p->geometry), module_of(p->fragment),
+-                                  module_of(p->compute) };
+-    memcpy(entry.modules, modules, sizeof(modules));
+-    entry.variant = p->variant;
+-    if (p->spec != 0)
+-        entry.spec = *p->spec;
+-    if (g->program_list == 0 || is_listed(g, entry))
+-        return;
+-    if (s_listed *slot = g->listed.push())
+-        *slot = entry;
+-    char text[4][16] = { "-", "-", "-", "-" };
+-    for (uint32_t i = 0; i < 4; i++)
+-        if (entry.modules[i] != k_no_module)
+-            snprintf(text[i], sizeof(text[i]), "%u", entry.modules[i]);
+-    if (entry.variant != k_variant_emitted || entry.spec.mask != 0)
+-        fprintf(g->program_list, "%s %s %s %s %u", text[0], text[1], text[2], text[3], entry.variant);
+-    else
+-        fprintf(g->program_list, "%s %s %s %s", text[0], text[1], text[2], text[3]);
+-    if (entry.spec.mask != 0) {
+-        fprintf(g->program_list, " s%x", entry.spec.mask);
++    if (none_a || none_b)
++        return none_a == none_b;
++    return a->hash == b->hash && a->mask == b->mask && memcmp(a->words, b->words, sizeof(a->words)) == 0;
++}
++
++// Level files only name programs that are also in the renderer's compile list.
++// Use the full declaration, never a persisted ordinal or a hash alone.
++uint32_t listed_slot(const s_gles *g, const s_listed &entry)
++{
++    for (uint32_t i = 0; i < g->listed.count; i++) {
++        const s_listed &q = g->listed.items[i];
++        if (q.variant == entry.variant && memcmp(q.modules, entry.modules, sizeof(q.modules)) == 0 &&
++            same_spec(&q.spec, &entry.spec))
++            return i + 1;
++    }
++    return 0;
++}
++
++void write_declaration(FILE *f, const s_listed &entry)
++{
++    for (uint32_t i = 0; i < 4; i++) {
++        if (i)
++            fputc(' ', f);
++        if (entry.modules[i] == k_no_module)
++            fputc('-', f);
++        else
++            fprintf(f, "%u", entry.modules[i]);
++    }
++    if (entry.variant || entry.spec.mask)
++        fprintf(f, " %u", entry.variant);
++    if (entry.spec.mask) {
++        fprintf(f, " s%x", entry.spec.mask);
+         for (uint32_t k = 0; k < 32; k++)
+             if (entry.spec.mask & (1u << k))
+-                for (uint32_t w = 0; w < k_spec_words; w++)
+-                    fprintf(g->program_list, " %x", entry.spec.words[k][w]);
+-    }
+-    fprintf(g->program_list, "\n");
++                for (uint32_t w : entry.spec.words[k])
++                    fprintf(f, " %x", w);
++    }
++    fputc('\n', f);
++}
++
++// Append and flush before attempting the link, even if growing the in-memory
++// list fails. Neither the level lock nor the optional history limits apply here.
++void list_program(s_gles *g, s_program *p)
++{
++    if ((p->compute ? p->compute : p->vertex)->retired || !g->program_list)
++        return;
++    s_listed entry = {};
++    entry.modules[0] = module_of(p->vertex);
++    entry.modules[1] = module_of(p->geometry);
++    entry.modules[2] = module_of(p->fragment);
++    entry.modules[3] = module_of(p->compute);
++    entry.variant = p->variant;
++    if (p->spec)
++        entry.spec = *p->spec;
++    p->list_slot = listed_slot(g, entry);
++    if (p->list_slot)
++        return;
++    if (s_listed *slot = g->listed.push()) {
++        *slot = entry;
++        p->list_slot = g->listed.count;
++    }
++    write_declaration(g->program_list, entry);
+     fflush(g->program_list);
++}
++
++const uint32_t k_line_bytes = 4096, k_map_bytes = k_map_limit * k_line_bytes;
++uint64_t current_level;
++
++uint32_t level_position(const s_gles *g, uint32_t slot)
++{
++    for (uint32_t i = 0; i < g->map_known; i++)
++        if (g->map_slots[i] == slot)
++            return i;
++    return g->map_known;
++}
++
++// With g->lock held. The renderer can request a link long before it selects
++// the program. Give existing hints priority in that order. Only a draw or
++// dispatch can add a new hint. The global compile list never changes order.
++void order_hint(s_gles *g, uint32_t slot, bool selected)
++{
++    if (!slot || g->map_seen == k_map_limit)
++        return;
++    uint32_t pos = level_position(g, slot);
++    if (pos < g->map_seen)
++        return;
++    if (pos == g->map_known) {
++        if (!selected)
++            return;
++        if (pos == k_map_limit)
++            pos--; // replace the last old hint in a full snapshot
++        else
++            g->map_known++;
++        g->map_dirty = true;
++    }
++    uint32_t *next = g->map_slots + g->map_seen;
++    if (pos > g->map_seen) {
++        memmove(next + 1, next, (pos - g->map_seen) * sizeof(*next));
++        g->map_dirty = true;
++    }
++    *next = slot;
++    g->map_seen++;
++}
++
++// Only the recording thread selects a program for a draw or dispatch.
++void record_use(s_gles *g, const s_program *p)
++{
++    const uint64_t live = __atomic_load_n(&current_level, __ATOMIC_ACQUIRE);
++    if (!live || !p->list_slot || p->used_on == __atomic_load_n(&g->map_generation, __ATOMIC_ACQUIRE))
++        return;
++    s_lock lock(&g->lock);
++    if ((p->compute ? p->compute : p->vertex)->retired ||
++        live != g->map_key || !g->map_read || p->list_slot > g->listed.count)
++        return;
++    order_hint(g, p->list_slot, true);
++    p->used_on = __atomic_load_n(&g->map_generation, __ATOMIC_RELAXED);
+ }
+
+ uint64_t spec_hash(const s_vspec &spec)
+@@ -6773,87 +6990,381 @@
+         *p->spec = *spec;
+ }
+
+-// Reads the list (another pack's starts over) and opens it to add to.
++// Read through a bad line, never through the byte budget. No partial last
++// record, embedded NUL, overlong continuation, or prefix of an overflowing number.
++struct s_list_reader {
++    FILE *file;
++    uint64_t remaining, rows;
++    char line[k_line_bytes];
++    bool torn;
++
++    bool next()
++    {
++        if (rows == 0)
++            return false;
++        rows--;
++        uint32_t n = 0;
++        bool bad = false;
++        while (remaining) {
++            remaining--;
++            const int ch = fgetc(file);
++            if (ch == EOF) {
++                torn = bad || n != 0;
++                return false;
++            }
++            if (ch == '\n') {
++                if (n && line[n - 1] == '\r')
++                    n--;
++                line[bad ? 0 : n] = 0;
++                return true;
++            }
++            if (!ch || n + 1 >= sizeof(line))
++                bad = true;
++            else
++                line[n++] = (char)ch;
++        }
++        return false;
++    }
++};
++
++bool number(const char *&s, uint32_t &out, unsigned radix = 10)
++{
++    const char *start = s;
++    uint32_t v = 0;
++    while (*s && *s != ' ') {
++        unsigned d = *s >= '0' && *s <= '9' ? *s - '0' :
++                     *s >= 'a' && *s <= 'f' ? *s - 'a' + 10 :
++                     *s >= 'A' && *s <= 'F' ? *s - 'A' + 10 : 16;
++        if (d >= radix || v > (0xffffffffu - d) / radix)
++            return false;
++        v = v * radix + d;
++        s++;
++    }
++    out = v;
++    return s != start;
++}
++
++bool parse_declaration(const char *s, s_listed &entry)
++{
++    memset(&entry, 0, sizeof(entry));
++    for (uint32_t i = 0; i < 4; i++) {
++        if (i && *s++ != ' ')
++            return false;
++        if (*s == '-') {
++            entry.modules[i] = k_no_module;
++            s++;
++        } else if (!number(s, entry.modules[i]) || entry.modules[i] == k_no_module)
++            return false;
++    }
++    if (!*s)
++        return true;
++    if (*s++ != ' ' || !number(s, entry.variant))
++        return false;
++    if (!*s)
++        return true;
++    if (*s++ != ' ' || *s++ != 's' || !number(s, entry.spec.mask, 16) || !entry.spec.mask)
++        return false;
++    for (uint32_t k = 0; k < 32; k++)
++        if (entry.spec.mask & (1u << k))
++            for (uint32_t &word : entry.spec.words[k])
++                if (*s++ != ' ' || !number(s, word, 16))
++                    return false;
++    entry.spec.hash = spec_hash(entry.spec);
++    return !*s;
++}
++
++// Use the execution model, since a guest vertex shader can run as compute.
++// Geometry modules are the rectangle-list helpers, not Xenos entries.
++enum { k_list_vs = 1, k_list_gs = 2, k_list_fs = 4, k_list_cs = 8 };
++
++// A small temporary index accelerates validation. A larger pack can be
++// checked directly too. No allocation or writer is needed to read the list.
++struct s_stage_index {
++    uint8_t stages[k_module_bits];
++
++    void scan(s_shader_pack *pack)
++    {
++        for (uint32_t i = 0; i < shader_pack_xenos_count(pack); i++) {
++            s_shader_pack_xenos x = {};
++            if (!shader_pack_get_xenos(pack, i, &x) || x.module_index >= k_module_bits)
++                continue;
++            stages[x.module_index] |= x.model == k_shader_pack_xenos_vertex ? k_list_vs :
++                                      x.model == k_shader_pack_xenos_fragment ? k_list_fs :
++                                      x.model == k_shader_pack_xenos_compute ? k_list_cs : 0;
++        }
++    }
++
++    bool has(s_shader_pack *pack, uint32_t module, uint32_t stage) const
++    {
++        if (module < k_module_bits)
++            return (stages[module] & stage) != 0;
++        const uint32_t model = stage == k_list_vs ? k_shader_pack_xenos_vertex :
++                               stage == k_list_fs ? k_shader_pack_xenos_fragment : k_shader_pack_xenos_compute;
++        for (uint32_t i = 0; i < shader_pack_xenos_count(pack); i++) {
++            s_shader_pack_xenos x = {};
++            if (shader_pack_get_xenos(pack, i, &x) && x.module_index == module && x.model == model)
++                return true;
++        }
++        return false;
++    }
++};
++
++uint32_t units_end(const s_shader *fragment);
++
++bool valid_declaration(s_gles *g, const s_stage_index &index, const s_listed &e)
++{
++    const uint32_t *m = e.modules;
++    const uint32_t v = e.variant;
++    s_shader_pack *pack = g->active_pack;
++    for (uint32_t i = 0; i < 4; i++)
++        if (m[i] != k_no_module &&
++            (m[i] >= g->module_count || (i != 1 && !index.has(pack, m[i], 1u << i))))
++            return false;
++    if (m[3] != k_no_module)
++        return m[0] == k_no_module && m[1] == k_no_module && m[2] == k_no_module && !v && !e.spec.mask;
++    const s_shader_pack_file_glsl_module *vs = 0;
++    if (m[0] == k_no_module || !shader_pack_glsl_module(pack, m[0], &vs, 0) ||
++        (m[1] != k_no_module && m[1] != shader_pack_xenos_rect_gs(pack, vs->outputs)) ||
++        (e.spec.mask && e.spec.mask != (vs->attributes | vs->buffer_elements)))
++        return false;
++    if (m[2] == k_no_module)
++        return v == k_variant_emitted;
++    s_shader fragment = {}, albedo = {};
++    if (!parse_module(g, pack, m[2], &fragment))
++        return false;
++    if (handheld_variant(v) && !reads_gbuffer(&fragment))
++        return false;
++    if (is_merged(v)) {
++        const uint32_t a = merged_albedo_module(v);
++        if (a >= g->module_count || !index.has(pack, a, k_list_fs) ||
++            v != merged_variant(a, (v & k_variant_opaque) != 0) || !parse_module(g, pack, a, &albedo) ||
++            reads_gbuffer(&albedo) || (albedo.record.inputs & ~vs->outputs) ||
++            units_end(&albedo) > k_albedo_offset || units_end(&fragment) > k_albedo_offset)
++            return false;
++    } else if (!lighting_handheld(v) &&
++               (v & ~(k_variant_opaque | k_variant_no_normal | k_variant_mesh_normal | (15u << k_variant_pwl_shift))))
++        return false;
++    const auto &fs = is_merged(v) ? albedo.record : fragment.record;
++    return (!(v & k_variant_opaque) && v != k_variant_handheld_alpha) ||
++           (fs.flags & k_shader_pack_glsl_alpha_test) != 0;
++}
++
++// Preserve the shipping list's append and warm-up semantics. Only complete,
++// validated declarations enter it. The optional level file cannot add to it.
+ void open_program_list(s_gles *g, s_shader_pack *pack)
+ {
+-    if (g->cache_dir[0] == 0 || g->spirv_test)
++    if (!g->cache_dir[0] || g->spirv_test)
+         return;
+     char path[600];
+     snprintf(path, sizeof(path), "%s/programs.list", g->cache_dir);
+-    const uint32_t crc = shader_pack_table_crc(pack);
++    g->pack_crc = shader_pack_table_crc(pack);
+     bool same_pack = false;
+-    if (FILE *f = fopen(path, "r")) {
+-        static char line[8192];
+-        static s_listed entry;
+-        unsigned long value = 0;
+-        same_pack = fgets(line, sizeof(line), f) != 0 && sscanf(line, "pack %lx", &value) == 1 && value == crc;
+-        while (same_pack && fgets(line, sizeof(line), f) != 0) {
+-            char text[4][16];
+-            unsigned variant = k_variant_emitted;
+-            if (sscanf(line, "%15s %15s %15s %15s %u", text[0], text[1], text[2], text[3], &variant) < 4)
+-                continue;
+-            memset(&entry, 0, sizeof(entry));
+-            for (uint32_t i = 0; i < 4; i++)
+-                entry.modules[i] = text[i][0] == '-' ? k_no_module : (uint32_t)strtoul(text[i], 0, 10);
+-            entry.variant = variant;
+-            if (const char *spec = strstr(line, " s")) {
+-                char *end = 0;
+-                entry.spec.mask = (uint32_t)strtoul(spec + 2, &end, 16);
+-                for (uint32_t k = 0; k < 32; k++)
+-                    if (entry.spec.mask & (1u << k))
+-                        for (uint32_t w = 0; w < k_spec_words; w++)
+-                            entry.spec.words[k][w] = (uint32_t)strtoul(end, &end, 16);
+-                entry.spec.hash = spec_hash(entry.spec);
++    if (FILE *f = fopen(path, "rb")) {
++        s_list_reader reader = { f, ~0ull, ~0ull, {}, false };
++        uint32_t crc;
++        if (reader.next() && !strncmp(reader.line, "pack ", 5)) {
++            const char *s = reader.line + 5;
++            same_pack = number(s, crc, 16) && !*s && crc == g->pack_crc;
++        }
++        if (same_pack) {
++            s_stage_index index = {};
++            index.scan(pack);
++            while (reader.next()) {
++                s_listed entry;
++                if (parse_declaration(reader.line, entry) && valid_declaration(g, index, entry) &&
++                    !listed_slot(g, entry))
++                    if (s_listed *slot = g->listed.push())
++                        *slot = entry;
+             }
+-            if (s_listed *slot = g->listed.push()) // (list_program only adds lines that are not listed)
+-                *slot = entry;
+         }
+         fclose(f);
+     }
+     g->program_list = fopen(path, same_pack ? "a" : "w");
+-    if (g->program_list != 0 && !same_pack) {
+-        fprintf(g->program_list, "pack %08x\n", crc);
++    if (g->program_list && !same_pack) {
++        fprintf(g->program_list, "pack %08x\n", g->pack_crc);
+         fflush(g->program_list);
+     }
+ }
+
+-// Compiles the listed programs the cache lacks (into the cache only: the game loads them when it asks for them).
+-void warm_programs(s_gles *g, s_shader_pack *pack)
+-{
+-    s_listed *entries = 0;
+-    uint32_t count = 0;
+-    {
+-        s_lock lock(&g->lock);
+-        count = g->listed.count;
+-        entries = count != 0 ? (s_listed *)malloc(count * sizeof(s_listed)) : 0;
+-        if (entries != 0)
+-            memcpy(entries, g->listed.items, count * sizeof(s_listed));
+-    }
+-    if (entries == 0 || !gl_enter(g)) {
+-        free(entries);
++// 64 bounded files. A slot collision costs hints, never a program match.
++void level_name(const s_gles *g, char (&path)[600], char (&header)[64])
++{
++    snprintf(path, sizeof(path), "%s/level-%02x.list", g->cache_dir, (uint32_t)g->map_key & 63u);
++    snprintf(header, sizeof(header), "level %08x %016llx", g->pack_crc, (unsigned long long)g->map_key);
++}
++
++void read_level(s_gles *g, uint64_t key)
++{
++    g->map_key = key;
++    __atomic_add_fetch(&g->map_generation, 1ull, __ATOMIC_RELEASE);
++    g->map_known = g->map_seen = 0;
++    g->map_read = g->map_dirty = false;
++    if (!key)
+         return;
+-    }
++    char path[600], header[64];
++    level_name(g, path, header);
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
++    if (fd < 0) {
++        g->map_read = errno == ENOENT;
++        return;
++    }
++    struct stat st = {};
++    FILE *f = 0;
++    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || !(f = fdopen(fd, "rb"))) {
++        close(fd);
++        return;
++    }
++    s_list_reader reader = { f, k_map_bytes, 1 + 2 * k_map_limit, {}, false };
++    if (reader.next() && !strcmp(reader.line, header)) {
++        while (reader.next()) {
++            s_listed entry;
++            const uint32_t slot = parse_declaration(reader.line, entry) ? listed_slot(g, entry) : 0;
++            if (slot && g->map_known < k_map_limit && level_position(g, slot) == g->map_known)
++                g->map_slots[g->map_known++] = slot;
++            else
++                g->map_dirty = true;
++        }
++        g->map_dirty |= reader.torn || !reader.remaining || !reader.rows;
++    }
++    const bool ok = !ferror(f);
++    g->map_read = fclose(f) == 0 && ok;
++}
++
++// A single writer acquires the level lock before reading. Never replace a
++// snapshot after a read error or a failed write, close or rename.
++void flush_level(s_gles *g)
++{
++    if (!g->level_writer || !g->map_read || !g->map_dirty)
++        return;
++    char path[600], header[64], temp[620];
++    level_name(g, path, header);
++    snprintf(temp, sizeof(temp), "%s.XXXXXX", path);
++    const int fd = mkstemp(temp);
++    if (fd < 0)
++        return;
++    FILE *f = fdopen(fd, "wb");
++    if (f) {
++        fprintf(f, "%s\n", header);
++        for (uint32_t i = 0; i < g->map_known && !ferror(f); i++)
++            write_declaration(f, g->listed.items[g->map_slots[i] - 1]);
++        const bool ok = !ferror(f);
++        if (fclose(f) == 0 && ok && !rename(temp, path)) {
++            g->map_dirty = false;
++            return;
++        }
++    } else
++        close(fd);
++    remove(temp);
++}
++
++void close_program_list(s_gles *g)
++{
++    flush_level(g);
++    if (g->level_writer)
++        fclose(g->level_writer);
++    if (g->program_list)
++        fclose(g->program_list);
++    g->program_list = g->level_writer = 0;
++    g->listed.release();
++    g->map_key = g->map_known = g->map_seen = g->pack_crc = g->preload_mb = 0;
++    g->map_read = g->map_dirty = g->level_confirmed = false;
++}
++
++// The launcher normally names a map by stem, the game by a scenario path.
++// Only use the former as a scheduling hint before the first frame.
++uint64_t level_key(const char *path)
++{
++    if (!path)
++        return 0;
++    const char *name = path;
++    for (const char *p = path; *p; p++)
++        if (*p == '/' || *p == '\\')
++            name = p + 1;
++    size_t n = strlen(name);
++    if (n >= 4 && !strcasecmp(name + n - 4, ".map"))
++        n -= 4;
++    uint64_t key = k_fnv_basis;
++    for (size_t i = 0; i < n; i++) {
++        char ch = name[i];
++        if (ch >= 'A' && ch <= 'Z')
++            ch += 'a' - 'A';
++        key = fnv64(key, &ch, 1);
++    }
++    return n ? key : 0;
++}
++
++void open_level(s_gles *g)
++{
++    if (!g->cache_dir[0] || g->spirv_test || g->test_recompile)
++        return;
++    g->preload_mb = env_uint("HALO3_GLES_PRELOAD_MB", g->fast_binds ? 64u : 0u);
++    if (!g->preload_mb)
++        return;
++    char path[600];
++    snprintf(path, sizeof(path), "%s/programs.lock", g->cache_dir);
++    g->level_writer = fopen(path, "a");
++    if (g->level_writer && flock(fileno(g->level_writer), LOCK_EX | LOCK_NB) != 0) {
++        fclose(g->level_writer);
++        g->level_writer = 0;
++    }
++    const uint64_t live = __atomic_load_n(&current_level, __ATOMIC_ACQUIRE);
++    g->level_confirmed = live != 0;
++    read_level(g, live ? live : level_key(getenv("HALO3_PROBE_MAP")));
++}
++
++// The vertex elements a vertex shader can be specialized to (0: none, or specialization off).
++uint32_t vertex_spec_mask(const s_gles *g, const s_shader *vertex)
++{
++    return g->vertex_spec && vertex != 0 ? vertex->record.attributes | vertex->record.buffer_elements : 0u;
++}
++
++s_program *listed_program(s_gles *g, const s_listed &entry, bool warming)
++{
++    // Only as38's warm pass can populate the module table. If it couldn't
++    // materialize a stage, leave the next attempt to the renderer.
++    auto stage = [&](uint32_t i) -> s_shader * {
++        if (i >= g->module_count)
++            return 0;
++        return warming ? pack_module(g, g->active_pack, i) : g->modules[i];
++    };
++    s_program *p = (s_program *)calloc(1, sizeof(s_program));
++    if (!p)
++        return 0;
++    s_shader **const stages[4] = { &p->vertex, &p->geometry, &p->fragment, &p->compute };
++    p->variant = entry.variant;
++    copy_spec(p, &entry.spec);
++    bool ok = entry.spec.mask == 0 || p->spec != 0;
++    for (uint32_t s = 0; s < 4; s++)
++        if (entry.modules[s] != k_no_module) {
++            *stages[s] = stage(entry.modules[s]);
++            ok = ok && *stages[s] != 0;
++        }
++    if (is_merged(p->variant)) {
++        p->albedo = stage(merged_albedo_module(p->variant));
++        ok = ok && p->albedo != 0;
++    }
++    if (ok && (p->vertex || p->compute))
++        return p;
++    free_program(p);
++    return 0;
++}
++
++// All listed misses get the same chance to compile as in as38, before
++// opening level history. The module lock keeps the list stable throughout.
++void warm_programs(s_gles *g)
++{
++    if ((!g->listed.count && !g->retire_preloads) || !gl_enter(g))
++        return;
++    if (g->retire_preloads)
++        discard_preloads(g, "previous pack");
+     const double start = now_ms();
+     uint32_t compiled = 0, failed = 0;
+-    for (uint32_t i = 0; i < count; i++) {
+-        s_program *p = (s_program *)calloc(1, sizeof(s_program));
+-        if (p == 0)
+-            break;
+-        s_shader **const stages[4] = { &p->vertex, &p->geometry, &p->fragment, &p->compute };
+-        p->variant = entries[i].variant;
+-        copy_spec(p, &entries[i].spec);
+-        bool modules = true;
+-        for (uint32_t s = 0; s < 4; s++)
+-            if (entries[i].modules[s] != k_no_module) {
+-                *stages[s] = (s_shader *)op_pack_xenos_module(&g->base, pack, entries[i].modules[s]);
+-                modules = modules && *stages[s] != 0;
+-            }
+-        if (is_merged(p->variant)) { // (a merged program's albedo module: in its variant)
+-            p->albedo = (s_shader *)op_pack_xenos_module(&g->base, pack, merged_albedo_module(p->variant));
+-            modules = modules && p->albedo != 0;
+-        }
++    for (uint32_t i = 0; i < g->listed.count; i++) {
++        s_program *p = listed_program(g, g->listed.items[i], true);
++        if (!p)
++            continue;
+         s_program scratch = *p; // (program_defines adds to the bindings: link_program makes p's; spec shared)
+-        s_text *defines = modules ? program_defines(g, &scratch) : 0;
++        s_text *defines = program_defines(g, &scratch);
+         char bin[600], fail[600];
+         const bool missing = defines != 0 && program_cache_path(g, p, defines, "bin", bin, sizeof(bin)) &&
+                              program_cache_path(g, p, defines, "fail", fail, sizeof(fail)) && !file_exists(bin) &&
+@@ -6865,31 +7376,205 @@
+         }
+         free_program(p);
+     }
+-    free(entries);
+     if (compiled + failed != 0) {
+         log_text("compiled %u listed programs the cache lacked (%u did not compile) in %.1f s, rss %u MB\n", compiled,
+                  failed, (now_ms() - start) / 1000.0, rss_mb());
+     }
+ }
+
+-// The vertex elements a vertex shader can be specialized to (0: none, or specialization off).
+-uint32_t vertex_spec_mask(const s_gles *g, const s_shader *vertex)
+-{
+-    return g->vertex_spec && vertex != 0 ? vertex->record.attributes | vertex->record.buffer_elements : 0u;
++// Speculation never calls the demand loader, creates a job, or records a
++// rejection. Its limits apply only here. Reserve space for an in-flight driver
++// allocation, the payload and a copy, in addition to the retained programs.
++const uint32_t k_preload_binary = 2u << 20, k_preload_files = 32u << 20;
++const uint32_t k_preload_scratch = (1u << 20) + (256u << 10);
++struct s_preload_budget {
++    uint64_t start_rss, limit;
++    uint32_t start_available, reserve, bytes, loaded;
++    double deadline;
++    bool rollback;
++
++    bool room(uint32_t scratch) const
++    {
++        const uint64_t rss = rss_bytes();
++        const uint32_t available = memory_available_mb();
++        if (!start_rss || !rss || !start_available || !available || available < reserve)
++            return false;
++        const uint64_t growth = rss > start_rss ? rss - start_rss : 0;
++        const uint64_t loss = start_available > available ? (uint64_t)(start_available - available) << 20 : 0;
++        const uint64_t charge = (uint64_t)loaded * (256u << 10); // allow for driver pages still resident after deletion
++        return growth + scratch <= limit && loss + scratch <= limit && charge + scratch <= limit &&
++               ((uint64_t)(available - reserve) << 20) >= scratch;
++    }
++};
++
++// False stops the batch. Malformed, unsupported and absent files are local
++// misses. Do all file work off the GL thread, including validating the length.
++bool preload_binary(s_gles *g, s_program *p, const char *path, s_preload_budget &budget)
++{
++    uint32_t header[3];
++    if (k_preload_files - budget.bytes < sizeof(header))
++        return false;
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
++    if (fd < 0)
++        return true;
++    struct stat st = {};
++    budget.bytes += sizeof(header);
++    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || read(fd, header, sizeof(header)) != (ssize_t)sizeof(header) ||
++        header[0] != k_binary_magic || !header[2] || header[2] > k_preload_binary ||
++        st.st_size != (off_t)(sizeof(header) + header[2]) ||
++        header[2] > k_preload_files - budget.bytes) {
++        close(fd);
++        return true;
++    }
++    if (!budget.room(k_preload_scratch + 2 * header[2])) {
++        close(fd);
++        return false;
++    }
++    void *data = malloc(header[2]);
++    const bool ok = data && read(fd, data, header[2]) == (ssize_t)header[2];
++    const bool closed = close(fd) == 0;
++    if (!ok || !closed || now_ms() >= budget.deadline || !budget.room(k_preload_scratch + header[2])) {
++        free(data);
++        return false;
++    }
++    budget.bytes += header[2];
++    bool driver_error = false;
++    auto load = [&] {
++        clear_gl_errors();
++        const GLuint name = g_gl.glCreateProgram();
++        GLint linked = 0;
++        if (name) {
++            g_gl.glProgramBinary(name, header[1], data, (GLsizei)header[2]);
++            g_gl.glGetProgramiv(name, GL_LINK_STATUS, &linked);
++            if (linked)
++                program_introspect(g, p, name);
++        }
++        g_gl.glFinish();
++        driver_error = !name || g_gl.glGetError() != GL_NO_ERROR;
++        if (linked && !driver_error)
++            p->name = name;
++        else if (name)
++            g_gl.glDeleteProgram(name);
++        if (driver_error)
++            clear_gl_errors();
++    };
++    gles_thread_run(load);
++    // Sample while the payload is still live, after driver synchronization.
++    if (p->name)
++        budget.loaded++;
++    budget.rollback = !budget.room(header[2]);
++    free(data);
++    return !budget.rollback && !driver_error;
++}
++
++// Called after the normal warm pass or on a level change, with module_lock
++// held. The list of successful names has no overlap with g->programs.
++void preload_programs(s_gles *g)
++{
++    if (!g->preload_mb || g->preloads || g->linking)
++        return;
++    uint32_t slots[k_map_limit], count;
++    {
++        s_lock lock(&g->lock);
++        count = g->map_known;
++        if (!count)
++            return;
++        memcpy(slots, g->map_slots, count * sizeof(*slots));
++    }
++    {
++        s_lock lock(&g->compile.lock);
++        if (g->compile.started)
++            return; // never start a new batch alongside a background compile
++    }
++    const double start = now_ms();
++    const uint32_t mb = g->preload_mb < 64 ? g->preload_mb : 64;
++    const uint32_t top = g->texture_max_auto == 2 ? g->texture_auto_mb : g->texture_max_auto ? 450u : 0u;
++    uint32_t reserve = g->compile_min_mb > 192 ? g->compile_min_mb : 192;
++    if (top > reserve)
++        reserve = top;
++    s_preload_budget budget = { rss_bytes(), (uint64_t)mb << 20, memory_available_mb(), reserve, 0, 0,
++                                start + 4000.0, false };
++    if (!budget.room(k_preload_scratch) || !gl_enter(g))
++        return;
++    uint32_t attempts = 0;
++    for (uint32_t n = 0; n < count && now_ms() < budget.deadline; n++) {
++        const uint32_t i = slots[n] - 1;
++        const s_listed &entry = g->listed.items[i];
++        if (!budget.room(k_preload_scratch))
++            break;
++        attempts++;
++        s_program *p = listed_program(g, entry, false);
++        if (!p)
++            break;
++        bool skip = entry.spec.mask != vertex_spec_mask(g, p->vertex);
++        for (s_program *q = g->programs; !skip && q; q = q->next)
++            skip = q->vertex == p->vertex && q->geometry == p->geometry && q->fragment == p->fragment &&
++                   q->compute == p->compute && q->variant == p->variant && same_spec(q->spec, p->spec);
++        bool more = true;
++        if (!skip) {
++            // program_defines can memoize fragment analysis. Keep speculative
++            // analysis, including any failure to read shader text, private.
++            s_shader copy = {};
++            s_shader *fragment = p->fragment;
++            if (fragment) {
++                s_lock lock(&g->pack_lock);
++                copy = *fragment;
++                p->fragment = &copy;
++            }
++            s_text *defines = program_defines(g, p);
++            p->fragment = fragment;
++            char path[600];
++            more = defines && program_cache_path(g, p, defines, "bin", path, sizeof(path)) &&
++                   preload_binary(g, p, path, budget);
++            free(defines);
++        }
++        if (p->name) {
++            p->list_slot = i + 1;
++            p->ready = 1;
++            p->next = g->preloads;
++            g->preloads = p;
++        } else
++            free_program(p);
++        if (!more)
++            break;
++    }
++    if (budget.rollback || !budget.room(0)) {
++        discard_preloads(g, "budget");
++        return;
++    }
++    log_text("preloaded %u programs (%u attempts, %u previously used, %.1f MB files) in %.0f ms, "
++             "rss %u -> %u MB, available %u -> %u MB\n",
++             budget.loaded, attempts, count, budget.bytes / 1048576.0, now_ms() - start,
++             (uint32_t)(budget.start_rss >> 20), rss_mb(), budget.start_available, memory_available_mb());
+ }
+
+ // Lists p and links it (outside g->lock); a SPIR-V pack has nothing to compile (draws with p are skipped).
+ void list_and_link(s_gles *g, s_program *p)
+ {
+     {
++        s_lock modules(&g->module_lock);
++        // This also covers a deferred generic fallback and a level change
++        // between program allocation and the link.
++        if (g->preloads) {
++            // Reserve the full normal link and texture budgets. Probe only
++            // on real misses under the module lock. Never defer a needed link.
++            const uint32_t top = g->texture_max_auto == 2 ? g->texture_auto_mb : g->texture_max_auto ? 450u : 0u;
++            const uint32_t available = memory_available_mb();
++            if (available < 256 || available - 64 < top || available - 64 < g->compile_min_mb)
++                discard_preloads(g, "demand headroom");
++        }
++        g->linking++;
+         s_lock lock(&g->lock);
+         list_program(g, p);
++        order_hint(g, p->list_slot, false);
+     }
+     const bool sources = p->compute != 0 ? p->compute->pack != 0
+                                          : p->vertex->pack != 0 && (p->geometry == 0 || p->geometry->pack != 0) &&
+                                                (p->fragment == 0 || p->fragment->pack != 0);
+     if (sources)
+         link_program(g, p, false);
++    s_lock modules(&g->module_lock);
++    g->linking--;
+ }
+
+ // The program of a stage set, linked once: the first caller links it, others wait for it. A generic program whose
+@@ -6901,15 +7586,34 @@
+     s_program *p = 0;
+     bool link = false;
+     {
+-        s_lock lock(&g->lock);
++        s_lock modules(&g->module_lock);
+         for (s_program *q = g->programs; q != 0; q = q->next)
+             if (q->vertex == vertex && q->geometry == geometry && q->fragment == fragment && q->compute == compute &&
+                 q->variant == variant && same_spec(q->spec, spec)) {
+                 p = q;
+                 break;
+             }
++        if (!p && link_now && !g->retire_preloads) {
++            for (s_program **slot = &g->preloads; *slot; slot = &(*slot)->next) {
++                s_program *q = *slot;
++                if (q->vertex == vertex && q->geometry == geometry && q->fragment == fragment &&
++                    q->compute == compute && q->albedo == albedo && q->variant == variant && same_spec(q->spec, spec)) {
++                    *slot = q->next;
++                    q->next = g->programs;
++                    g->programs = q;
++                    s_lock lock(&g->lock);
++                    order_hint(g, q->list_slot, false);
++                    __atomic_add_fetch(&g->programs_loaded, 1u, __ATOMIC_RELAXED);
++                    return q;
++                }
++            }
++        }
+         if (p == 0) {
+             p = (s_program *)calloc(1, sizeof(s_program));
++            if (!p && g->preloads) { // even a deferred base must fit
++                discard_preloads(g, "program allocation");
++                p = (s_program *)calloc(1, sizeof(s_program));
++            }
+             if (p == 0)
+                 return 0;
+             p->vertex = vertex;
+@@ -6919,6 +7623,10 @@
+             p->variant = variant;
+             p->albedo = albedo; // (a merged program's: the variant names it, program_defines needs it)
+             copy_spec(p, spec);
++            if (spec && spec->mask && !p->spec) {
++                free(p);
++                return 0;
++            }
+             p->next = g->programs;
+             g->programs = p;
+             link = link_now;
+@@ -7021,12 +7729,14 @@
+                            albedo_targets(state->color_attachment_count, state->color_formats[1],
+                                           state->depth_format != k_gpu_format_undefined) &&
+                            module_bit(g->zero_off_modules, fragment) && !reads_gbuffer(fragment);
+-    // Restrict the shortcut to the known tangent-frame layouts, and only while using the simple
+-    // handheld response. Rigid meshes (notably bark), full SH and reflections keep their maps.
++    // Only known tangent frames. The optional quality trade substitutes an interpolated
++    // world normal in the same G-buffer. Keep full lightmaps, probe coefficients, rigid
++    // materials, normal alpha, reflections and alpha-test coverage on their usual paths.
++    const bool simple_light = !g->handheld_lm_sh && g->handheld_probe == 0.0f;
+     const uint32_t family = vertex->module_index == 762 ? 1u : vertex->module_index == 56 ? 2u : 0u;
+     const bool mesh_normal = (g->mesh_normals & family) && g->handheld_lighting == 2 && g->handheld_bump &&
+-                             !g->handheld_lm_sh && !g->single_pass && g->handheld_spec == 0.0f &&
+-                             g->handheld_probe == 0.0f && !g->no_albedo &&
++                             (simple_light || g->mesh_lighting) && !g->single_pass && g->handheld_spec == 0.0f &&
++                             !g->no_albedo &&
+                              g->handheld_env == 0.0f && fragment && state && (fragment->record.inputs & 14u) == 14u &&
+                              albedo_targets(state->color_attachment_count, state->color_formats[1],
+                                             state->depth_format != k_gpu_format_undefined) &&
+@@ -7263,9 +7973,9 @@
+     const double mb = 1.0 / (1024.0 * 1024.0);
+     log_text("memory: %u images %.1f MB (render targets %.1f, textures %.1f: never-loaded level 0 %.1f, BC decoded "
+              "%.1f from %.1f), buffers %.1f MB; kept converted %.1f MB (%u reused); encoded by the worker %u "
+-             "(%.1f MB queued); %u MB available\n", count, total * mb, targets * mb, sampled * mb, unused_level0 * mb,
++             "(%.1f MB queued); rss %u MB, %u MB available\n", count, total * mb, targets * mb, sampled * mb, unused_level0 * mb,
+              decoded * mb, bc * mb, __atomic_load_n(&g->buffer_bytes, __ATOMIC_RELAXED) * mb, g->kept_bytes * mb,
+-             g->kept_reused, g->async_converted, g->convert_queued_bytes * mb, memory_available_mb());
++             g->kept_reused, g->async_converted, g->convert_queued_bytes * mb, rss_mb(), memory_available_mb());
+     log_text("draws: %u issued, %u skipped\n", g->draws, g->draws_skipped);
+     char line[512];
+     int n = snprintf(line, sizeof(line), "memory: textures by format (MB):");
+@@ -7277,11 +7987,32 @@
+
+ void harvest_queries(s_gles *, s_frame &frame) { frame.query_count = 0; } // results are read on demand
+
++void update_level(s_gles *g)
++{
++    s_lock modules(&g->module_lock);
++    if (!g->preload_mb)
++        return;
++    const uint64_t live = __atomic_load_n(&current_level, __ATOMIC_ACQUIRE);
++    if (!live && !g->level_confirmed)
++        return;
++    g->level_confirmed = live != 0;
++    if (live == g->map_key)
++        return;
++    discard_preloads(g, "level change");
++    {
++        s_lock lock(&g->lock);
++        flush_level(g);
++        read_level(g, live);
++    }
++    preload_programs(g);
++}
++
+ gpu_result op_frame_begin(s_gpu_backend *gpu)
+ {
+     s_gles *g = self_of(gpu);
+     if (!cmd_enter(g))
+         return k_gpu_error;
++    update_level(g);
+     if (g->stall_frame != 0 && g->frame_serial + 1u == g->stall_frame) // HALO3_GLES_STALL_FRAME: a compile-sized stall
+         usleep(10u * 1000u * 1000u);
+     s_lock lock(&g->lock);
+@@ -7297,6 +8028,8 @@
+     }
+     frame.groups = 0;
+     collect_retired(g);
++    if (serial % 120u == 0)
++        flush_level(g);
+     frame.serial = serial;
+     g->frame_serial = serial;
+     g_gles_bloom_dropped = g->bloom_every > 1 && serial % g->bloom_every != 0; // (bloom_dropped)
+@@ -8060,7 +8793,6 @@
+         g_gl.glCopyTexSubImage2D(GL_TEXTURE_2D, (GLint)destination_level, destination_x, destination_y, source_x, source_y,
+                                  (GLsizei)width, (GLsizei)height);
+         g->shadow.texture[0] = 0; // (unit 0's binding changed)
+-        g->shadow.last_tex_group = 0;
+         return;
+     }
+     if (same_size && blittable &&
+@@ -8254,11 +8986,7 @@
+     if (sh.sampler_epoch != g->sampler_epoch) {
+         sh.sampler_epoch = g->sampler_epoch;
+         memset(sh.sampler, 0xff, sizeof(sh.sampler));
+-        sh.last_tex_group = 0;
+-    }
+-    if (g->fast_binds && merge == 0 && g->profile.level == 0 && draw_group != 0 &&
+-        draw_group == sh.last_tex_group && program == sh.last_tex_program && !g->measure_pass)
+-        return; // (bloom_measure_view decides per draw)
++    }
+     static const GLenum k_swizzle[4] = { GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
+                                          GL_TEXTURE_SWIZZLE_A };
+     for (uint32_t i = 0; i < program->unit_count; i++) {
+@@ -8300,8 +9028,6 @@
+             sh.sampler[u] = sampler;
+         }
+     }
+-    sh.last_tex_group = merge == 0 ? draw_group : 0;
+-    sh.last_tex_program = program;
+ }
+
+ // What the draw's constant block `binding` holds (the frontend's ring, mapped), or NULL.
+@@ -8392,7 +9118,6 @@
+             g_gl.glBindTexture(GL_TEXTURE_BUFFER, texture);
+             sh.texture[b.unit] = k_buffer_texture_serial;
+             sh.texture_target[b.unit] = GL_TEXTURE_BUFFER;
+-            sh.last_tex_group = 0;
+         }
+         if (g->buffer_texture_serial[b.unit] != buffer->serial || g->buffer_texture_size[b.unit] != size) {
+             set_unit(g, b.unit);
+@@ -8861,7 +9586,6 @@
+                 continue;
+             g_gl.glBindSampler(unit, g->present_sampler);
+             g->shadow.sampler[unit] = g->present_sampler;
+-            g->shadow.last_tex_group = 0;
+         }
+         if (memcmp(v, program->scene_set[i], sizeof(v)) != 0) {
+             g_gl.glUniform4fv(program->scene_at[i], 1, v);
+@@ -8958,6 +9682,7 @@
+     bind_attributes(g, program);
+     bind_phase(5);
+     sh.valid = true;
++    record_use(g, program);
+     if (g->profile.level == 4)
+         g->profile.cpu.binds += now_ms() - binds;
+     return true;
+@@ -9368,6 +10093,7 @@
+     bind_buffers(g, p->program);
+     bind_units(g, p->program);
+     g_gl.glDispatchCompute(groups_x, groups_y, groups_z);
++    record_use(g, p->program);
+ }
+
+ void op_cmd_memory_barrier(s_gpu_backend *gpu)
+@@ -9411,7 +10137,6 @@
+     set_unit(g, 0);
+     g_gl.glBindTexture(image->target, image->name);
+     g->shadow.texture[0] = 0;
+-    g->shadow.last_tex_group = 0;
+     if (f.conversion == k_convert_none) {
+         g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer->name);
+         g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)columns);
+@@ -9851,7 +10576,6 @@
+         sh.sampler[0] = g->helper_sampler;
+     }
+     sh.texture[0] = 0;
+-    sh.last_tex_group = 0;
+     if (ubo != 0) {
+         g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo->name, ubo_offset, ubo_size);
+         sh.ubo[0] = 0;
+@@ -9912,7 +10636,6 @@
+     image->name = r[pick].name;
+     image->serial = r[pick].serial;
+     memset(image->bound_swizzle, 0xff, sizeof(image->bound_swizzle)); // unknown: the next bind sets it
+-    g->shadow.last_tex_group = 0;
+ }
+
+ // A same-size rectangle copy of a 2D color image as a pass (k_helper_copy): glCopyImageSubData and glBlitFramebuffer
+@@ -9982,7 +10705,6 @@
+         sh.sampler[0] = g->helper_sampler;
+     }
+     sh.texture[0] = 0;
+-    sh.last_tex_group = 0;
+     const uint32_t params[4] = { (uint32_t)(sx - dx), (uint32_t)(sy - dy), 0u, 0u };
+     g_gl.glUniform4uiv(0, 1, params);
+     timer.t4 = timed ? now_ms() : 0.0;
+@@ -10253,7 +10975,6 @@
+             identity_swizzle(src);
+             g_gl.glBindSampler(0, g->present_sampler);
+             g->shadow.texture[0] = 0;
+-            g->shadow.last_tex_group = 0;
+             g->shadow.sampler[0] = g->present_sampler;
+             if (fused && g->pending_gamma.ramp != 0) {
+                 g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, g->pending_gamma.ramp->name,
+@@ -10399,7 +11120,9 @@
+ void op_destroy(s_gpu_backend *gpu)
+ {
+     s_gles *g = self_of(gpu);
++    stop_compiles(g);
+     if (gl_enter(g)) {
++        discard_preloads(g, "shutdown");
+         g_gl.glFinish();
+         for (uint32_t i = 0; i < g->frames_in_flight; i++) {
+             wait_fence(g, g->frames[i]);
+@@ -10412,12 +11135,12 @@
+         g->completed_serial = g->frame_serial + 2u;
+         stop_conversions(g);
+         collect_retired(g);
+-        stop_compiles(g);
+         for (s_program *p = g->programs; p != 0;) {
+             s_program *next = p->next;
+             free_program(p);
+             p = next;
+         }
++        g->programs = 0;
+         for (uint32_t i = 0; i < k_units; i++)
+             if (g->measured[i].name != 0)
+                 g_gl.glDeleteTextures(1, &g->measured[i].name);
+@@ -10450,12 +11173,24 @@
+             g_gl.eglDestroySurface(g->display, g->context_surfaces.items[i]);
+     g->contexts.release();
+     g->context_surfaces.release();
+-    free(g->modules);
++    while (g->preloads) { // no current context at shutdown
++        s_program *p = g->preloads;
++        g->preloads = p->next;
++        free(p->spec);
++        free(p);
++    }
++    release_modules(g);
++    while (g->retired_modules) {
++        s_shader *s = g->retired_modules;
++        g->retired_modules = s->retired_next;
++        if (s->pack)
++            shader_pack_close(s->pack);
++        free(s);
++    }
+     free(g->single_pass);
+     free(g->held);
+-    if (g->program_list != 0)
+-        fclose(g->program_list);
+-    g->listed.release();
++    pthread_mutex_destroy(&g->module_lock);
++    pthread_mutex_destroy(&g->pack_lock);
+     pthread_mutex_destroy(&g->lock);
+     free(g);
+ }
+@@ -10567,6 +11302,7 @@
+     }
+     pthread_mutex_init(&g->lock, 0);
+     pthread_mutex_init(&g->pack_lock, 0);
++    pthread_mutex_init(&g->module_lock, 0);
+     pthread_mutex_init(&g->compile.lock, 0);
+     pthread_cond_init(&g->compile.wake, 0);
+     pthread_cond_init(&g->compile.stopped, 0);
+@@ -10802,10 +11538,13 @@
+     g->handheld_keep_env = env_flag("HALO3_GLES_HANDHELD_KEEP_ENV", false);
+     g->handheld_keep_flat = env_uint("HALO3_GLES_HANDHELD_KEEP_FLAT", 16);
+     g->handheld_relief = env_float("HALO3_GLES_HANDHELD_RELIEF", 0.5f);
++    g->probe_fill = env_float("HALO3_GLES_PROBE_FILL", 0.0f);
++    if (!(g->probe_fill > 0.0f && g->probe_fill <= 0.2f)) g->probe_fill = 0.0f;
+     g->handheld_floor = env_float("HALO3_GLES_HANDHELD_FLOOR", 0.0f);
+     g->handheld_spec = env_float("HALO3_GLES_HANDHELD_SPEC", 0.0f);
+     g->handheld_opt =env_flag("HALO3_GLES_HANDHELD_OPT", false);
+     g->mesh_normals = env_uint("HALO3_GLES_MESH_NORMALS", g->handheld_opt ? 3u : 0u);
++    g->mesh_lighting = env_flag("HALO3_GLES_MESH_LIGHTING", false);
+     g->foliage_material = env_flag("HALO3_GLES_FOLIAGE_MATERIAL", g->handheld_opt);
+     g->handheld_fog = env_flag("HALO3_GLES_HANDHELD_FOG", false);
+     g->handheld_bump = env_flag("HALO3_GLES_HANDHELD_BUMP", false);
+@@ -10946,4 +11685,11 @@
+     return 1;
+ }
+
++// The port samples the loaded scenario on the game thread, including unloads.
++// Only the identifier crosses threads, never a pointer into game memory.
++extern "C" void PORT_MS_ABI port_gles_scenario(const char *path)
++{
++    __atomic_store_n(&current_level, level_key(path), __ATOMIC_RELEASE);
++}
++
+ #endif /* __linux__ */
+--- a/port/sdk/d3d/gles_gl.cpp
++++ b/port/sdk/d3d/gles_gl.cpp
+@@ -236,7 +236,7 @@
+         uint64_t end = __atomic_load_n(&g_q.written, __ATOMIC_ACQUIRE);
+         if (end == at && g_events != 0 && idle_since == 0)
+             idle_since = now_ns(CLOCK_MONOTONIC_RAW);
+-        for (int spin = 0; spin < 2000 && end == at; spin++) {
++        for (int spin = 0; spin < 96 && end == at; spin++) {
+             relax();
+             end = __atomic_load_n(&g_q.written, __ATOMIC_ACQUIRE);
+         }
+@@ -347,7 +347,7 @@
+
+ void wait_done(s_wait &w)
+ {
+-    for (int spin = 0; spin < 4000; spin++) {
++    for (int spin = 0; spin < 256; spin++) {
+         if (__atomic_load_n(&w.done, __ATOMIC_ACQUIRE) != 0)
+             return;
+         relax();
+--- a/tu/blamlibxbox/main_time.cpp
++++ b/tu/blamlibxbox/main_time.cpp
+@@ -244,6 +244,7 @@
+ #define MAIN_TIME_MAX(a, b) ((a) > (b) ? (a) : (b))
+ #define MAIN_TIME_MIN(a, b) ((a) < (b) ? (a) : (b))
+ // @address 0x88640 ?main_time_update@@YAMXZ
++extern "C" unsigned long port_d3d_frames_between_ticks(void);
+ float main_time_update()
+ {
+     unsigned long system_milliseconds = GetTickCount();
+@@ -258,6 +259,11 @@
+     __int64 target_vblank = globals->vblank_index + 1;
+ #if !defined(_XBOX) || defined(__clang__)
+     const unsigned long vblank_rate = port_d3d_vertical_blank_rate();
++    // Schedule the next simulation update on the next even refresh in
++    // 30 Hz gameplay. A late loop still consumes all elapsed refreshes.
++    // Keep the original title/menu and uncapped update paths untouched.
++    if (game_time > 0 && vblank_rate == 60 && !port_d3d_frames_between_ticks())
++        target_vblank = (globals->vblank_index | 1LL) + 1;
+     float elapsed = 0.0f;
+     static long long s_uncapped_freq = 0;
+     static long long s_uncapped_last = 0;
+--- a/tu/graphicslibxbox/render_method_submit.cpp
++++ b/tu/graphicslibxbox/render_method_submit.cpp
+@@ -2289,6 +2289,12 @@
+     }
+     return result;
+ }
++#if !defined(_XBOX) || defined(__clang__)
++extern "C" void __cdecl port_draw_mesh(D3DDevice *device, int primitive, unsigned int start, unsigned int count, int vertex_type);
++#else
++#define port_draw_mesh(device, primitive, start, count, vertex_type) \
++    D3DDevice_DrawIndexedVertices(device, primitive, 0, start, count)
++#endif
+ // @address 0x458438 render_method_submit_build_cached_entry
+ extern "C" unsigned char render_method_submit_build_cached_entry(c_rasterizer_xenon_memory *memory, s_rasterizer_entry *cached,
+     const c_render_method *render_method, long tag_index, const s_render_geometry *geometry,
+@@ -2344,8 +2350,8 @@
+             g_command_buffer_device->m_Pending.m_Mask[2] &= ~(1ui64 << 17);
+             long count = index_type == 5 ? (long)range->count - 2 : (long)range->count / 3;
+             D3DPRIMITIVETYPE primitive = g_primitive_types[index_type];
+-            D3DDevice_DrawIndexedVertices(g_command_buffer_device, primitive, 0, range->start,
+-                D3DVERTEXCOUNT(primitive, count));
++            port_draw_mesh(g_command_buffer_device, primitive, range->start,
++                D3DVERTEXCOUNT(primitive, count), part->vertex_type);
+             drawn = true;
+         }
+     }
+--- a/port/sdk/runtime/port_config.c
++++ b/port/sdk/runtime/port_config.c
+@@ -354,7 +354,10 @@
+     unsigned long wide, high;
+     if (!number_of(w, w_length, &wide) || !number_of(h, h_length, &high))
+         return 0;
+-    if (wide < CONFIG_RESOLUTION_MIN_WIDTH || wide > CONFIG_RESOLUTION_MAX_WIDTH || high < CONFIG_RESOLUTION_MIN_HEIGHT ||
++    // Three panel pixels per game pixel on the 720-square handheld. This has
++    // exactly as many pixels as the smallest supported 320x180 surface.
++    const int square_240 = wide == 240ul && high == 240ul;
++    if ((!square_240 && wide < CONFIG_RESOLUTION_MIN_WIDTH) || wide > CONFIG_RESOLUTION_MAX_WIDTH || high < CONFIG_RESOLUTION_MIN_HEIGHT ||
+         high > CONFIG_RESOLUTION_MAX_HEIGHT || (wide & 1ul) != 0 || (high & 1ul) != 0 ||
+         wide * high > CONFIG_RESOLUTION_MAX_PIXELS)
+         return 0;
+@@ -1324,7 +1327,7 @@
+         if (!__atomic_test_and_set(&reported, __ATOMIC_RELAXED)) {
+             port_write_error("port: config: HALO3_RESOLUTION ");
+             port_write_error(value);
+-            port_write_error(" is not native or an even WxH from 320x180 to 7680x4320 (at most 5120x2160's pixels): native\n");
++            port_write_error(" is not native, 240x240 or an even WxH from 320x180 to 7680x4320 (at most 5120x2160's pixels): native\n");
+         }
+     }
+     if (width != 0)
+--- a/tu/graphicslibxbox/camera_fx_settings.cpp
++++ b/tu/graphicslibxbox/camera_fx_settings.cpp
+@@ -27,6 +27,8 @@
+ #ifdef HALO3_64BIT
+ #include "cseries/crt_xdk.h"
+ extern "C" unsigned int port_vk_frame_rate();
++extern "C" int port_vk_meter_read(const void *, const void *, float *, unsigned short *);
++extern "C" void port_vk_meter_reference(unsigned short);
+ #endif
+
+ // Minimum of the last N samples of a 60-entry ring buffer.
+@@ -72,9 +74,24 @@
+         float measured = 0.0f;
+         if (exposure.surface != -1) {
+             c_rasterizer::e_surface surface = (c_rasterizer::e_surface)(exposure.surface + 42);
+-            c_rasterizer::lock_surface_as_texture(surface, 16, &pixels, &pitch);
+-            measured = -half_to_real(*(unsigned short *)pixels);
+-            camera_fx_settings_unlock_surface(surface);
++            unsigned short sample;
++#ifdef HALO3_64BIT
++            float basis = exposure.previous;
++            c_render_surface *rs = g_rasterizer_surface_groups[surface].get_specialized_surface(surface);
++            const int meter = port_vk_meter_read(rs->get_d3d_texture(), &exposure, &basis, &sample);
++            if (meter > 0)
++                adjusted = basis + adjustment;
++            else
++#endif
++            {
++                c_rasterizer::lock_surface_as_texture(surface, 16, &pixels, &pitch);
++                sample = *(unsigned short *)pixels;
++                camera_fx_settings_unlock_surface(surface);
++#ifdef HALO3_64BIT
++                if (meter < 0) port_vk_meter_reference(sample);
++#endif
++            }
++            measured = -half_to_real(sample);
+         }
+         target = adjusted + measured;
+     }
+--- a/port/sdk/d3d/vulkan_device.cpp
++++ b/port/sdk/d3d/vulkan_device.cpp
+@@ -785,7 +785,7 @@
+ constexpr uint32_t k_record_slots = 8192;
+ // Spin across short gaps between draws. Park on the monitor for frame pacing
+ // and longer dependencies, which otherwise consume a core between bursts.
+-constexpr unsigned k_record_spin_count = 256;
++constexpr unsigned k_record_spin_count = 48;
+ constexpr size_t k_record_slab_size = 16u << 20;
+ template<class T> struct s_record_optional {
+     T value;
+@@ -856,6 +856,20 @@
+     struct { s_record_command cmd; alignas(16) uint8_t capture[192]; } slots[k_record_slots];
+ };
+ s_record_queue g_record;
++struct s_meter {
++    uint64_t seq, frame, posted;
++    const void *camera;
++    float basis;
++    uint32_t calls, delivered, checked, different;
++    int mode;
++    uint16_t direct;
++    alignas(64) uint16_t bits;
++    bool ok;
++    const void *seen[8];
++    uint32_t empty, view, gap, head;
++    const void *last_base;
++};
++static s_meter g_meter;
+ // The GLES backend's texture size cap (its texture_cap(): 0 none): the texture levels above it are not converted.
+ extern "C" { uint32_t g_texture_cap_hint; }
+ thread_local bool g_record_worker, g_record_reading;
+@@ -2011,6 +2025,9 @@
+     g_record.slab_index = 0;
+     g_record.slab = g_record.slabs[0];
+     g_record.prev_present_seq = 0;
++    g_meter = {};
++    const char *meter = getenv("HALO3_EXPOSURE_PIPE");
++    if (meter && (meter[0] == '1' || meter[0] == '2') && !meter[1]) g_meter.mode = meter[0] - '0';
+     __atomic_store_n(&g_record.owner, (uint32_t)GetCurrentThreadId(), __ATOMIC_RELEASE);
+     g_record.stopping = false;
+     g_record.used = 0;
+@@ -5111,6 +5128,7 @@
+ struct s_data_binding {
+     s_gpu_buffer *buffer;
+     uint32_t offset;
++    bool narrow; // index bindings only, zero-initialized for generated/ring indices
+ };
+
+ // What a stream's converted copy depends on: the declaration's elements in that stream (xenos_vertex_convert_stream
+@@ -5401,7 +5419,14 @@
+     const uint32_t out_count_value = quads ? count / 4u * 6u : count;
+     s_buffer_entry *entry = 0;
+     if (indices.key != 0 && (!quads || (first & 3u) == 0)) {
+-        const uint32_t signature = indices.index_size | (indices.big_endian ? 0x100u : 0u) | (quads ? 0x200u : 0u);
++        // Native 16-bit indices need neither CPU widening nor the twice-as-large
++        // device copy. GLES fixed restart follows the element type. Keep all
++        // conversion paths (including ring draws and Vulkan fast packets) at u32.
++        static const bool compact_indices = getenv("HALO3_GLES_INDEX16") && getenv("HALO3_GLES_INDEX16")[0] == '1';
++        const bool narrow = compact_indices && !g_vk && !quads && !indices.big_endian && indices.index_size == 2;
++        const uint32_t stride = narrow ? 2u : 4u;
++        const uint32_t signature = indices.index_size | (indices.big_endian ? 0x100u : 0u) | (quads ? 0x200u : 0u) |
++                                   (narrow ? 0x400u : 0u);
+         const uint32_t touch_epoch = __atomic_load_n(&g_port_vk_resource_touch_epoch, __ATOMIC_ACQUIRE);
+         const uint64_t key = key_of(indices.key) ^ (uint64_t)mix32(signature);
+         uint32_t &cached = g_index_cache[mix64(key) & (k_index_cache_size - 1u)];
+@@ -5420,7 +5445,8 @@
+             entry->touch_epoch = touch_epoch;
+             entry->last_used_frame = g_presented;
+             out->buffer = entry->buffer;
+-            out->offset = (quads ? first / 4u * 6u : first) * 4u;
++            out->offset = (quads ? first / 4u * 6u : first) * stride;
++            out->narrow = narrow;
+             *out_count = out_count_value;
+             return true;
+         }
+@@ -5448,18 +5474,24 @@
+             entry->touch_epoch = touch_epoch;
+             entry->dynamic = 0;
+             entry->last_used_frame = g_presented;
+-            uint32_t *converted = (uint32_t *)malloc((size_t)converted_count * 4u);
+-            if (converted == 0)
+-                return false;
+-            convert_indices(indices, 0, quads ? total / 4u * 4u : total, quads, converted);
+-            entry->buffer = gpu_buffer_create(g_gpu, converted_count * 4u, k_gpu_buffer_index,
++            uint32_t *converted = 0;
++            const void *upload = indices.data;
++            if (!narrow) {
++                converted = (uint32_t *)malloc((size_t)converted_count * 4u);
++                if (converted == 0)
++                    return false;
++                convert_indices(indices, 0, quads ? total / 4u * 4u : total, quads, converted);
++                upload = converted;
++            }
++            entry->buffer = gpu_buffer_create(g_gpu, converted_count * stride, k_gpu_buffer_index,
+                                               k_gpu_memory_gpu);
+             const bool ok = entry->buffer != 0 &&
+-                            gpu_buffer_upload(g_gpu, entry->buffer, 0, converted, converted_count * 4u) == k_gpu_ok;
++                            gpu_buffer_upload(g_gpu, entry->buffer, 0, upload, converted_count * stride) == k_gpu_ok;
+             free(converted);
+             if (ok) {
+                 out->buffer = entry->buffer;
+-                out->offset = (quads ? first / 4u * 6u : first) * 4u;
++                out->offset = (quads ? first / 4u * 6u : first) * stride;
++                out->narrow = narrow;
+                 *out_count = out_count_value;
+                 return true;
+             }
+@@ -5534,6 +5566,11 @@
+ void draw_indexed_from(const s_data_binding &binding, uint32_t index_count, int32_t vertex_offset,
+                        uint32_t instance_count, uint32_t first_instance, bool bind_at_offset = false)
+ {
++    if (binding.narrow) {
++        gpu_cmd_bind_index_buffer(g_gpu, binding.buffer, 0, k_gpu_index_uint16);
++        gpu_cmd_draw_indexed(g_gpu, index_count, instance_count, binding.offset / 2u, vertex_offset, first_instance);
++        return;
++    }
+     const bool direct_offset = bind_at_offset || (binding.offset & 3u) != 0;
+     const uint32_t offset = direct_offset ? binding.offset : 0u;
+     const uint32_t first = direct_offset ? 0u : binding.offset / 4u;
+@@ -9903,6 +9940,123 @@
+     }
+ }
+
++// Only this camera's one-pixel half-float meter can tolerate delayed CPU
++// delivery. All ordinary texture locks and the first read stay synchronous.
++// Runs on the recorder worker, at exactly the original lock's position.
++static bool meter_read(const void *key, const s_port_d3d_texture_source &src, uint16_t *out)
++{
++    if (!g_gpu || g_started <= 0) return false;
++    s_texture_entry *e = resolved_entry(key, src);
++    if (!e || !e->cpu_read || !e->readback_serial) {
++        static uint32_t misses;
++        if (++misses < 4 || !(misses % 40)) {
++            char line[140];
++            snprintf(line, sizeof(line), "meter unprimed %u exists %d active %u\n",
++                     misses, int(e != nullptr), e ? e->cpu_read : 0u);
++            port_write_error(line);
++        }
++        return false;
++    }
++    if (e->base != src.base || e->d3d_format != src.desc.d3d_format ||
++        e->width != 1 || e->height != 1 || !e->cpu_read || !e->readback_serial ||
++        e->readback_level || e->readback_layer || !e->readback) return false;
++    const uint64_t in_flight = g_gpu->caps.frames_in_flight;
++    const bool pending = e->readback_serial + in_flight > g_frame_serial;
++    auto *buf = e->readback;
++    if (pending && readback_lag() && e->readback_older &&
++        e->readback_older_serial + in_flight <= g_frame_serial &&
++        !e->readback_older_level && !e->readback_older_layer) {
++        if (e->readback_older_x || e->readback_older_y ||
++            e->readback_older_w != 1 || e->readback_older_h != 1) return false;
++        buf = e->readback_older;
++    } else {
++        if (e->readback_x || e->readback_y || e->readback_w != 1 || e->readback_h != 1)
++            return false;
++        if (pending && gpu_frame_wait(g_gpu, e->readback_slot) != k_gpu_ok)
++            return false;
++    }
++    gpu_buffer_invalidate(g_gpu, buf);
++    const void *p = gpu_buffer_mapped(g_gpu, buf);
++    if (!p) return false;
++    memcpy(out, p, sizeof(*out));
++    return true;
++}
++
++// Mode 1 checks the delivered bits against the original lock on the same
++// request. Mode 2 uses the previous completed request and its matching basis.
++int PORT_MS_ABI port_vk_meter_read(const void *key, const void *camera, float *basis, uint16_t *sample)
++{
++    if (!record_remote() || !record_owner()) return 0;
++    s_record_client client;
++    if (!client.admitted || g_vk || !g_meter.mode) return 0;
++    s_port_d3d_texture_source src = {};
++    if (!key || !port_d3d_texture_get_source(key, &src) || !src.base ||
++        src.desc.width != 1 || src.desc.height != 1 || src.desc.d3d_format != 0x1a22ab5du)
++        return 0;
++    // A single outstanding result. Queue completion publishes the worker's
++    // writes before they are consumed and before another request is posted.
++    if (g_meter.seq) record_wait(g_meter.seq, "previous-meter");
++    const uint64_t gap = g_meter.frame - g_meter.posted;
++    const bool valid = g_meter.seq && g_meter.ok && camera == g_meter.camera && gap >= 1 && gap <= 2;
++    if (!g_meter.ok) ++g_meter.empty;
++    else if (camera != g_meter.camera) ++g_meter.view;
++    else if (!gap || gap>2) ++g_meter.gap;
++    // Prime each rotating surface synchronously once, even if the other
++    // surface already returned a valid sample. The first lock enables
++    // readback for future resolves into this particular allocation.
++    // The first few surfaces exist before they have been resolved. If
++    // a sample failed, prime that same surface at the next opportunity.
++    // A fallback on the following frame usually locks a different surface.
++    if (g_meter.seq && !g_meter.ok)
++        for (auto &base : g_meter.seen)
++            if (base == g_meter.last_base) base = nullptr;
++    g_meter.last_base = src.base;
++    bool warm = false;
++    for (const void *base : g_meter.seen)
++        if (src.base == base) { warm = true; break; }
++    if (!warm) {
++        unsigned slot = 0;
++        while (slot < 8 && g_meter.seen[slot]) ++slot;
++        g_meter.seen[slot < 8 ? slot : g_meter.head % 8] = src.base;
++        ++g_meter.head;
++    }
++    const bool deliver = valid && warm && g_meter.mode == 2;
++    if (g_meter.mode == 1 && valid) {
++        ++g_meter.checked;
++        if (g_meter.direct != g_meter.bits) ++g_meter.different;
++    }
++    const float current = *basis;
++    if (deliver) {
++        *basis = g_meter.basis;
++        *sample = g_meter.bits;
++        ++g_meter.delivered;
++    }
++    g_meter.camera = camera;
++    g_meter.basis = current;
++    g_meter.posted = g_meter.frame;
++    if (++g_meter.calls % 300u == 0) {
++        char msg[180];
++        snprintf(msg, sizeof(msg), "camera meter: %u calls, %u delivered, %u checked, %u different\n",
++                 g_meter.calls, g_meter.delivered, g_meter.checked, g_meter.different);
++        port_write_error(msg);
++        snprintf(msg,sizeof(msg),"meter fallback: empty %u, view %u, frame gap %u, new surfaces %u\n",
++                 g_meter.empty, g_meter.view, g_meter.gap, g_meter.head);
++        port_write_error(msg);
++    }
++    // Only compare the two addresses as keys. Never dereference a guest
++    // address asynchronously or store an entry pointer outside this packet.
++    const auto fn = [key, src] { g_meter.ok = meter_read(key, src, &g_meter.bits); };
++    g_meter.seq = record_publish(record_command(fn), sizeof(fn));
++    static_assert(sizeof(fn) <= sizeof(g_record.slots[0].capture) && alignof(decltype(fn)) <= 16);
++    return g_meter.mode == 1 ? -1 : int(deliver);
++}
++
++void PORT_MS_ABI port_vk_meter_reference(uint16_t sample)
++{
++    g_meter.direct = sample;
++}
++
++
+ void PORT_MS_ABI port_vk_texture_lock_mode(const void *texture, uint32_t level, uint32_t layer, int read_only)
+ {
+     if (record_remote()) {
+@@ -10173,6 +10327,7 @@
+             const auto cmd_fn = [front_buffer] { port_vk_present(front_buffer); };
+             const uint64_t seq = record_publish(record_command(cmd_fn), sizeof(cmd_fn));
+             g_record.prev_present_seq = seq;
++            ++g_meter.frame;
+             {
+                 s_record_resource_guard guard;
+                 g_record.slab_index ^= 1u;
+@@ -13112,6 +13267,27 @@
+                     }
+                 }
+             }
++            // A write touching a four-row chunk need not change a single live
++            // register. Reuse a covered block only after exact comparisons of
++            // every live run. Do not advance the chunk or generation tags.
++            if (!same_gen && !same_chunks && !missing && !literals && first != last &&
++                cache.data_valid && !g_vk) {
++                static unsigned int tries = 0, hits = 0;
++                auto run = first;
++                for (; run != last; ++run) {
++                    const uint32_t at = run->first * 16u;
++                    if (!xe_rows_equal(cache.data + at, source + at, run->count))
++                        break;
++                }
++                same_chunks = run == last;
++                hits += same_chunks;
++                if (++tries == 100000u) {
++                    char report[100];
++                    snprintf(report, sizeof(report), "live uniform rows: %u / %u reuses\n", hits, tries);
++                    port_write_error(report);
++                    tries = hits = 0;
++                }
++            }
+             if (missing == 0 && (same_gen || same_chunks)) {
+                 if (vk_cpu_profile()) g_vk_cpu_prof.blk_hits++;
+                 cache.covered_rows = &rows;
+@@ -13129,7 +13305,11 @@
+         if (!carry && !literals && first != last) {
+             memcpy(cache.valid.bits, rows.bits, words * sizeof(uint32_t));
+             for (auto run = first; run != last; ++run) {
+-                xe_rows_copy(dst + 16u * run->first, source + 16u * run->first, run->count);
++                const uint32_t at = run->first * 16u;
++                if (!g_vk)
++                    xe_rows_copy_both(dst + at, cache.data + at, source + at, run->count);
++                else
++                    xe_rows_copy(dst + at, source + at, run->count);
+                 if (vk_cpu_profile()) g_vk_cpu_prof.blk_bytes += 16u * run->count;
+             }
+         } else {
+@@ -13163,7 +13343,7 @@
+         cache.last_gen = gen;
+         cache.covered_rows = &rows;
+         cache.literals_id = literals_id;
+-        cache.data_valid = 0;
++        cache.data_valid = !g_vk && !carry && !literals && first != last;
+         cache.chunk_gen_valid = chunk_gen != 0;
+         return true;
+     }
