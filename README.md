@@ -13,7 +13,8 @@ same way.
 **More native ports for these handhelds** (Mario Kart 7, Super Smash Bros. Brawl, New Super Mario Bros. Wii, Super Mario Galaxy and
 Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-ports).
 
-- **Status (2026-12-11): Playable on RG CubeXX at `360x360` (2× integer upscale), with native `720x720` menus and pause screens, Halo CE-style CPU particles, and the baked lighting decoded the way Halo 3 does it (sun, shadows, characters lit from the level's light probes): about 30 fps walking through quiet areas, 16-17 fps in firefights on The Covenant (58-64 ms a frame; 30 there is the open problem). Work in progress, no release yet.**
+- **Status (2026-12-21): playable on the RG CubeXX at `360x360` in the development build.** In six runs of our automated firefight test on The Covenant it averaged 38-46 ms a frame depending on the run (about 22-26 fps); the opening cutscene averaged about 28 fps. The first fight still pauses for about a second while graphics programs load. The goal is 30 fps in firefights. Details in the [devlog](docs/DEVLOG.md).
+- **Earlier status (2026-12-11): Playable on RG CubeXX at `360x360` (2× integer upscale), with native `720x720` menus and pause screens, Halo CE-style CPU particles, and the baked lighting decoded the way Halo 3 does it (sun, shadows, characters lit from the level's light probes): about 30 fps walking through quiet areas, 16-17 fps in firefights on The Covenant (58-64 ms a frame; 30 there is the open problem). Work in progress, no release yet.**
   - **Correction (2026-12-09 evening):** the 30 fps figures below were measured with timed inputs that, on The Covenant, walked the player into water and rocks. With a test autopilot that fights like a player, The Covenant runs 60-67 ms a frame in firefights and 33-40 ms in calm stretches; the CPU is the limit (the game, the GL driver and the audio engine each use most of a core). Details in the [devlog](docs/DEVLOG.md).
   - **1:1 30 FPS Max-Fidelity (`360x360` 3D gameplay + dynamic `720x720` menus/lobbies/pause screens via `HALO3_UI_RES_SCALE=menu` + CPU particles `HALO3_PARTICLES=2` + bump maps, L1-SH & metallic specular/rim + animated refracted water + smooth foliage fade + volumetric god-rays):**
     - **Main Menu, Lobbies & In-Game Pause Menu:** Exact 1:1 native **`720x720`** crisp text on the RG CubeXX LCD, switching dynamically to `360x360` during live combat to reclaim `+9 ms/frame`.
@@ -47,6 +48,8 @@ Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-por
 ## Latest progress
 
 The full log with numbers for every step is in [docs/DEVLOG.md](docs/DEVLOG.md).
+
+**2026-12-21: firefights at 22-26 fps, The Covenant's opening at about 28.** Our automated firefight test on The Covenant now averages 38-46 ms a frame in the development build, depending on the run (58-64 ms on 2026-12-11). Three changes did it: cheaper shaders, a sound engine rewritten for the handheld processor's NEON vector unit (with a freeze at checkpoint reloads found and fixed on the way), and a cheaper game thread (physics, collision and vector maths). The first fight's pause while graphics programs load, about a second, is the next target.
 
 **2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes.** The handheld
 lighting shader now applies the auto-exposure and decodes Halo 3's spherical-harmonic lightmaps in full, so the sun

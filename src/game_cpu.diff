@@ -1,0 +1,1458 @@
+diff --git a/include/cseries/port_optimization.h b/include/cseries/port_optimization.h
+new file mode 100644
+index 0000000..88444d5
+--- /dev/null
++++ b/include/cseries/port_optimization.h
+@@ -0,0 +1,15 @@
++#ifndef CSERIES_PORT_OPTIMIZATION_H
++#define CSERIES_PORT_OPTIMIZATION_H
++
++// The port normally maps __forceinline to plain inline for cross-unit linkage.
++// Opt in only for small, fully defined helpers on measured hot paths.
++#if defined(__clang__) && defined(HALO3_64BIT)
++#define PORT_HOT_INLINE inline __attribute__((always_inline))
++// Only for scratch storage whose read prefix is initialized by its producer.
++#define PORT_UNINITIALIZED [[clang::uninitialized]]
++#else
++#define PORT_HOT_INLINE __forceinline
++#define PORT_UNINITIALIZED
++#endif
++
++#endif
+diff --git a/include/math/real_math.h b/include/math/real_math.h
+index 432bff8..969bc50 100644
+--- a/include/math/real_math.h
++++ b/include/math/real_math.h
+@@ -3,6 +3,7 @@
+ 
+ #include "cseries/cseries.h"
+ #include "cseries/crt_xdk.h"
++#include "cseries/port_optimization.h"
+ 
+ const float k_real_epsilon = 0.0001f;
+ const float k_real_tiny_epsilon = 0.000001f;
+@@ -158,19 +159,19 @@ static __forceinline real_vector2d *point_from_line2d(const real_vector2d *point
+     return result;
+ }
+ 
+-static __forceinline float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
++static PORT_HOT_INLINE float dot_product3d(const real_vector3d *a, const real_vector3d *b) {
+     return a->i * b->i + a->j * b->j + a->k * b->k;
+ }
+ 
+-static __forceinline float dot_product3d(const real_point3d *a, const real_vector3d *b) {
++static PORT_HOT_INLINE float dot_product3d(const real_point3d *a, const real_vector3d *b) {
+     return a->x * b->i + a->y * b->j + a->z * b->k;
+ }
+ 
+-static __forceinline float dot_product3d(const real_vector3d *a, const real_point3d *b) {
++static PORT_HOT_INLINE float dot_product3d(const real_vector3d *a, const real_point3d *b) {
+     return a->i * b->x + a->j * b->y + a->k * b->z;
+ }
+ 
+-static __forceinline float magnitude_squared3d(const real_vector3d *a) {
++static PORT_HOT_INLINE float magnitude_squared3d(const real_vector3d *a) {
+     return a->i * a->i + a->j * a->j + a->k * a->k;
+ }
+ 
+@@ -246,7 +247,7 @@ static __forceinline real_vector3d *negate_vector3d(const real_vector3d *a, real
+     return result;
+ }
+ 
+-static __forceinline real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *result) {
++static PORT_HOT_INLINE real_vector3d *vector_from_points3d(const real_point3d *a, const real_point3d *b, real_vector3d *result) {
+     result->i = b->x - a->x;
+     result->j = b->y - a->y;
+     result->k = b->z - a->z;
+@@ -272,7 +273,7 @@ static __forceinline real_rectangle2d *set_real_rectangle2d(
+     return rectangle;
+ }
+ 
+-static __forceinline real_point3d *point_from_line3d(const real_point3d *point, const real_vector3d *vector, float t, real_point3d *result) {
++static PORT_HOT_INLINE real_point3d *point_from_line3d(const real_point3d *point, const real_vector3d *vector, float t, real_point3d *result) {
+     result->x = point->x + vector->i * t;
+     result->y = point->y + vector->j * t;
+     result->z = point->z + vector->k * t;
+diff --git a/include/objects/object_header_access.h b/include/objects/object_header_access.h
+index 162a580..cb639b9 100644
+--- a/include/objects/object_header_access.h
++++ b/include/objects/object_header_access.h
+@@ -1,24 +1,25 @@
+ #ifndef OBJECTS_OBJECT_HEADER_ACCESS_H
+ #define OBJECTS_OBJECT_HEADER_ACCESS_H
+ 
++#include "cseries/port_optimization.h"
+ #include "memory/data_types.h"
+ #include "memory/tls_data_arrays.h"
+ #include "objects/object_types.h"
+ #include "objects/object_datum.h"
+ 
+-static __forceinline s_object_header *object_header_get(datum_index object_index) {
++static PORT_HOT_INLINE s_object_header *object_header_get(datum_index object_index) {
+     return &((s_object_header *)object_header_data->data)[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)];
+ }
+ 
+-static __forceinline const s_object_header *object_header_get_const(datum_index object_index) {
++static PORT_HOT_INLINE const s_object_header *object_header_get_const(datum_index object_index) {
+     return &((const s_object_header *)object_header_data->data)[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)];
+ }
+ 
+-static __forceinline object_datum *object_get(datum_index object_index) {
++static PORT_HOT_INLINE object_datum *object_get(datum_index object_index) {
+     return object_header_get(object_index)->datum;
+ }
+ 
+-static __forceinline void *object_get_and_verify_type(datum_index object_index, unsigned long type_mask) {
++static PORT_HOT_INLINE void *object_get_and_verify_type(datum_index object_index, unsigned long type_mask) {
+     (void)type_mask;
+     return object_header_get(object_index)->datum;
+ }
+diff --git a/include/phys/phys_math_value_types.h b/include/phys/phys_math_value_types.h
+index 3b2b54d..b6184ad 100644
+--- a/include/phys/phys_math_value_types.h
++++ b/include/phys/phys_math_value_types.h
+@@ -5,6 +5,7 @@
+ // methods are defined by hk_math.h after its transform classes.
+ 
+ #include "cseries/crt_xdk.h"
++#include "cseries/port_optimization.h"
+ #include <math.h>
+ #include <stddef.h>
+ #include <ppcintrinsics.h>
+@@ -26,6 +27,22 @@ extern const __vector4 phys_simd_vec_minus_half;
+ class phys_vec4;
+ typedef const phys_vec4 &phys_vec4_param;
+ 
++// Only lane zero of lvlx survives the splat. Its four bytes are at the
++// effective address unless the word straddles a 16-byte boundary, in which
++// case the original load supplies the partial word and zero padding.
++static PORT_HOT_INLINE __vector4 phys_load_scalar_splat(const void *p)
++{
++#if defined(__clang__) && defined(HALO3_64BIT)
++    if (__builtin_expect(((__SIZE_TYPE__)p & 15u) <= 12u, 1)) {
++        unsigned int bits;
++        __builtin_memcpy(&bits, p, sizeof(bits));
++        port_v4su lanes = { bits, bits, bits, bits };
++        return port_vmx_from_v4su(lanes);
++    }
++#endif
++    return __vspltw(__lvlx(p, 0), 0);
++}
++
+ class phys_simd_scalar {
+ public:
+     __vector4 m_simd_scalar;
+@@ -33,13 +50,11 @@ public:
+     inline phys_simd_scalar() {}
+     inline phys_simd_scalar(const __vector4 &x) : m_simd_scalar(x) {}
+     inline phys_simd_scalar(const float &x) {
+-        m_simd_scalar = __lvlx(&x, 0);
+-        m_simd_scalar = __vspltw(m_simd_scalar, 0);
++        m_simd_scalar = phys_load_scalar_splat(&x);
+     }
+     inline void set(const __vector4 &x) { m_simd_scalar = x; }
+     inline void set(const float &x) {
+-        m_simd_scalar = __lvlx(&x, 0);
+-        m_simd_scalar = __vspltw(m_simd_scalar, 0);
++        m_simd_scalar = phys_load_scalar_splat(&x);
+     }
+     __forceinline void set_zero() { m_simd_scalar = phys_simd_vec_0000; }
+     inline operator float() const {
+diff --git a/include/tag_files/tag_groups.h b/include/tag_files/tag_groups.h
+index 3f2760b..6d0d1d4 100644
+--- a/include/tag_files/tag_groups.h
++++ b/include/tag_files/tag_groups.h
+@@ -16,12 +16,12 @@ extern const cache_file_tag_instance *global_tag_instances;
+ void *tag_try_and_get_unsafe(tag group_tag, datum_index tag_index);
+ datum_index tag_iterator_next(tag_iterator *iterator);
+ 
+-static __forceinline void *tag_get(tag group_tag, datum_index tag_index) {
++static PORT_HOT_INLINE void *tag_get(tag group_tag, datum_index tag_index) {
+     (void)group_tag;
+     return global_tag_instances[DATUM_INDEX_TO_ABSOLUTE_INDEX(tag_index)].definition;
+ }
+ 
+-static __forceinline void *tag_block_get_element_with_size(const s_tag_block *block, long index, long element_size) {
++static PORT_HOT_INLINE void *tag_block_get_element_with_size(const s_tag_block *block, long index, long element_size) {
+     return (char *)block->address + index * element_size;
+ }
+ 
+diff --git a/include/tag_files/tag_types.h b/include/tag_files/tag_types.h
+index 0fce899..09d8152 100644
+--- a/include/tag_files/tag_types.h
++++ b/include/tag_files/tag_types.h
+@@ -1,6 +1,7 @@
+ #ifndef TAG_FILES_TAG_TYPES_H
+ #define TAG_FILES_TAG_TYPES_H
+ 
++#include "cseries/port_optimization.h"
+ #include "memory/wrapped_arrays.h"
+ 
+ #if defined(_WIN64) || defined(__LP64__)
+@@ -8,13 +9,13 @@
+ template<typename t_target>
+ struct s_tag_pointer {
+     unsigned long value;
+-    __forceinline t_target *get() const { return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(value)); }
++    PORT_HOT_INLINE t_target *get() const { return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(value)); }
+     __forceinline t_target *get() const volatile { return reinterpret_cast<t_target *>(static_cast<unsigned __int64>(value)); }
+-    __forceinline operator t_target *() const { return get(); }
++    PORT_HOT_INLINE operator t_target *() const { return get(); }
+     __forceinline operator t_target *() const volatile { return get(); }
+     template<typename t_other>
+-    __forceinline explicit operator t_other() const { return (t_other)(unsigned __int64)value; }
+-    __forceinline t_target *operator->() const { return get(); }
++    PORT_HOT_INLINE explicit operator t_other() const { return (t_other)(unsigned __int64)value; }
++    PORT_HOT_INLINE t_target *operator->() const { return get(); }
+     __forceinline bool operator!() const { return value == 0; }
+     __forceinline t_target *operator=(t_target *ptr) {
+         unsigned __int64 raw = reinterpret_cast<unsigned __int64>(ptr);
+diff --git a/port/sdk/include/vectorintrinsics.h b/port/sdk/include/vectorintrinsics.h
+index 59558d0..f3a696f 100644
+--- a/port/sdk/include/vectorintrinsics.h
++++ b/port/sdk/include/vectorintrinsics.h
+@@ -17,14 +17,20 @@
+ #undef __lvx
+ #undef __stvx
+ 
+-static inline __vector4 port_vmx_load16(const void *address)
++#ifdef HALO3_64BIT
++#define PORT_VMX_INLINE static inline __attribute__((always_inline))
++#else
++#define PORT_VMX_INLINE static inline
++#endif
++
++PORT_VMX_INLINE __vector4 port_vmx_load16(const void *address)
+ {
+     __vector4 value;
+     __builtin_memcpy(&value, address, sizeof(value));
+     return value;
+ }
+ 
+-static inline void port_vmx_store16(void *address, __vector4 value)
++PORT_VMX_INLINE void port_vmx_store16(void *address, __vector4 value)
+ {
+     __builtin_memcpy(address, &value, sizeof(value));
+ }
+@@ -38,28 +44,28 @@ typedef float port_v4sf __attribute__((vector_size(16), aligned(1)));
+ typedef unsigned int port_v4su __attribute__((vector_size(16), aligned(1)));
+ typedef int port_v4si __attribute__((vector_size(16), aligned(1)));
+ 
+-static inline port_v4sf port_vmx_to_v4sf(__vector4 v)
++PORT_VMX_INLINE port_v4sf port_vmx_to_v4sf(__vector4 v)
+ {
+     port_v4sf r;
+     __builtin_memcpy(&r, &v, 16);
+     return r;
+ }
+ 
+-static inline __vector4 port_vmx_from_v4sf(port_v4sf r)
++PORT_VMX_INLINE __vector4 port_vmx_from_v4sf(port_v4sf r)
+ {
+     __vector4 out;
+     __builtin_memcpy(&out, &r, 16);
+     return out;
+ }
+ 
+-static inline port_v4su port_vmx_to_v4su(__vector4 v)
++PORT_VMX_INLINE port_v4su port_vmx_to_v4su(__vector4 v)
+ {
+     port_v4su r;
+     __builtin_memcpy(&r, &v, 16);
+     return r;
+ }
+ 
+-static inline __vector4 port_vmx_from_v4su(port_v4su r)
++PORT_VMX_INLINE __vector4 port_vmx_from_v4su(port_v4su r)
+ {
+     __vector4 out;
+     __builtin_memcpy(&out, &r, 16);
+@@ -101,6 +107,45 @@ static inline port_v4su port_vmx_i32_to_u32(port_v4si s)
+     return u;
+ }
+ 
++#ifdef PORT_ARM64
++// The game target has no arm_neon.h. A one-register TBL selects bytes 0..15
++// and returns zero for every other index, including wrapped negative indices.
++typedef unsigned char port_v16ub __attribute__((vector_size(16), aligned(1)));
++PORT_VMX_INLINE port_v16ub port_vmx_tbl(port_v16ub table, port_v16ub indices)
++{
++    port_v16ub out;
++    __asm__("tbl %0.16b, { %1.16b }, %2.16b" : "=w"(out) : "w"(table), "w"(indices));
++    return out;
++}
++
++PORT_VMX_INLINE __vector4 port_vmx_vperm(__vector4 a, __vector4 b, __vector4 c)
++{
++    // Selectors and output have the same host byte order. Reverse only the
++    // two low bits of each source index to number bytes from the word's MSB.
++    port_v16ub left, right, selectors;
++    __builtin_memcpy(&left, &a, 16);
++    __builtin_memcpy(&right, &b, 16);
++    __builtin_memcpy(&selectors, &c, 16);
++    port_v16ub index = (selectors & 31) ^ 3;
++    // Exactly one lookup is in range. Toggling bit 4 selects the other half.
++    port_v16ub bytes = port_vmx_tbl(left, index) | port_vmx_tbl(right, index ^ 16);
++    __vector4 out;
++    __builtin_memcpy(&out, &bytes, 16);
++    return out;
++}
++
++PORT_VMX_INLINE __vector4 port_vmx_shift_load(const unsigned char *aligned, int shift)
++{
++    const port_v16ub lanes = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
++    port_v16ub input;
++    __builtin_memcpy(&input, aligned, 16);
++    port_v16ub bytes = port_vmx_tbl(input, lanes + (unsigned char)shift);
++    __vector4 out;
++    __builtin_memcpy(&out, &bytes, 16);
++    return out;
++}
++#endif
++
+ static inline unsigned int port_vmx_cr6(port_v4su mask)
+ {
+ #ifdef PORT_ARM64
+@@ -138,21 +183,25 @@ static inline void port_vmx_stvewx(__vector4 vSrc, void *base, int offset)
+     __asm__ volatile("" : : : "memory");
+ }
+ 
+-static inline __vector4 port_vmx_lvlx(const void *base, int offset)
++PORT_VMX_INLINE __vector4 port_vmx_lvlx(const void *base, int offset)
+ {
+     const unsigned char *p = (const unsigned char *)base + offset;
+     unsigned int sh = (unsigned int)((__SIZE_TYPE__)p & 15u);
+     const unsigned char *aligned = p - sh;
+     __asm__ volatile("" : "+r"(aligned) : : "memory");
++#ifdef PORT_ARM64
++    return port_vmx_shift_load(aligned, (int)sh);
++#else
+     unsigned __int128 v;
+     __builtin_memcpy(&v, aligned, 16);
+     v >>= (sh * 8u);
+     __vector4 out;
+     __builtin_memcpy(&out, &v, 16);
+     return out;
++#endif
+ }
+ 
+-static inline __vector4 port_vmx_lvrx(const void *base, int offset)
++PORT_VMX_INLINE __vector4 port_vmx_lvrx(const void *base, int offset)
+ {
+     const unsigned char *p = (const unsigned char *)base + offset;
+     unsigned int sh = (unsigned int)((__SIZE_TYPE__)p & 15u);
+@@ -164,40 +213,44 @@ static inline __vector4 port_vmx_lvrx(const void *base, int offset)
+     }
+     const unsigned char *aligned = p - sh;
+     __asm__ volatile("" : "+r"(aligned) : : "memory");
++#ifdef PORT_ARM64
++    return port_vmx_shift_load(aligned, (int)sh - 16);
++#else
+     unsigned __int128 v;
+     __builtin_memcpy(&v, aligned, 16);
+     v <<= ((16u - sh) * 8u);
+     __builtin_memcpy(&out, &v, 16);
+     return out;
++#endif
+ }
+ 
+ /* Floating-point arithmetic. */
+-static inline __vector4 port_vmx_vaddfp(__vector4 VRA, __vector4 VRB)
++PORT_VMX_INLINE __vector4 port_vmx_vaddfp(__vector4 VRA, __vector4 VRB)
+ {
+     return port_vmx_from_v4sf(port_vmx_to_v4sf(VRA) + port_vmx_to_v4sf(VRB));
+ }
+ 
+-static inline __vector4 port_vmx_vsubfp(__vector4 VRA, __vector4 VRB)
++PORT_VMX_INLINE __vector4 port_vmx_vsubfp(__vector4 VRA, __vector4 VRB)
+ {
+     return port_vmx_from_v4sf(port_vmx_to_v4sf(VRA) - port_vmx_to_v4sf(VRB));
+ }
+ 
+-static inline __vector4 port_vmx_vmulfp(__vector4 VRA, __vector4 VRB)
++PORT_VMX_INLINE __vector4 port_vmx_vmulfp(__vector4 VRA, __vector4 VRB)
+ {
+     return port_vmx_from_v4sf(port_vmx_to_v4sf(VRA) * port_vmx_to_v4sf(VRB));
+ }
+ 
+-static inline __vector4 port_vmx_vmaddfp(__vector4 VRA, __vector4 VRB, __vector4 VRC)
++PORT_VMX_INLINE __vector4 port_vmx_vmaddfp(__vector4 VRA, __vector4 VRB, __vector4 VRC)
+ {
+     return port_vmx_from_v4sf(port_vmx_to_v4sf(VRA) * port_vmx_to_v4sf(VRB) + port_vmx_to_v4sf(VRC));
+ }
+ 
+-static inline __vector4 port_vmx_vnmsubfp(__vector4 VRA, __vector4 VRB, __vector4 VRC)
++PORT_VMX_INLINE __vector4 port_vmx_vnmsubfp(__vector4 VRA, __vector4 VRB, __vector4 VRC)
+ {
+     return port_vmx_from_v4sf(-(port_vmx_to_v4sf(VRA) * port_vmx_to_v4sf(VRB) - port_vmx_to_v4sf(VRC)));
+ }
+ 
+-static inline __vector4 port_vmx_vmsum3fp(__vector4 VRA, __vector4 VRB)
++PORT_VMX_INLINE __vector4 port_vmx_vmsum3fp(__vector4 VRA, __vector4 VRB)
+ {
+     port_v4sf p = port_vmx_to_v4sf(VRA) * port_vmx_to_v4sf(VRB);
+     port_v4sf p0 = __builtin_shufflevector(p, p, 0, 0, 0, 0);
+@@ -206,7 +259,7 @@ static inline __vector4 port_vmx_vmsum3fp(__vector4 VRA, __vector4 VRB)
+     return port_vmx_from_v4sf((p0 + p1) + p2);
+ }
+ 
+-static inline __vector4 port_vmx_vmsum4fp(__vector4 VRA, __vector4 VRB)
++PORT_VMX_INLINE __vector4 port_vmx_vmsum4fp(__vector4 VRA, __vector4 VRB)
+ {
+     port_v4sf p = port_vmx_to_v4sf(VRA) * port_vmx_to_v4sf(VRB);
+     port_v4sf s1 = p + __builtin_shufflevector(p, p, 1, 0, 3, 2);
+@@ -348,7 +401,7 @@ static inline __vector4 port_vmx_vspltisw(int SIM)
+     return port_vmx_from_v4su(out);
+ }
+ 
+-static inline __vector4 port_vmx_vspltw(__vector4 VRB, unsigned int UIM)
++PORT_VMX_INLINE __vector4 port_vmx_vspltw(__vector4 VRB, unsigned int UIM)
+ {
+     port_v4su b = port_vmx_to_v4su(VRB);
+     switch (UIM & 3u) {
+@@ -373,7 +426,7 @@ static inline __vector4 port_vmx_vmrglw(__vector4 VRA, __vector4 VRB)
+     return port_vmx_from_v4su(__builtin_shufflevector(a, b, 2, 6, 3, 7));
+ }
+ 
+-static inline __vector4 port_vmx_vpermwi(__vector4 VRB, unsigned int imm)
++PORT_VMX_INLINE __vector4 port_vmx_vpermwi(__vector4 VRB, unsigned int imm)
+ {
+     port_v4su b = port_vmx_to_v4su(VRB);
+     port_v4su out = {
+@@ -385,7 +438,7 @@ static inline __vector4 port_vmx_vpermwi(__vector4 VRB, unsigned int imm)
+     return port_vmx_from_v4su(out);
+ }
+ 
+-static inline __vector4 port_vmx_vrlimi(__vector4 VRT, __vector4 VRB, unsigned int WMASK, unsigned int SHW)
++PORT_VMX_INLINE __vector4 port_vmx_vrlimi(__vector4 VRT, __vector4 VRB, unsigned int WMASK, unsigned int SHW)
+ {
+     port_v4su t = port_vmx_to_v4su(VRT);
+     port_v4su b = port_vmx_to_v4su(VRB);
+@@ -524,6 +577,27 @@ static inline __vector4 port_vmx_vctsxs(__vector4 VRB, unsigned int scale)
+ 
+ #ifndef PORT_VMX128_IMPL
+ 
++// The C runtime also exports port_vmx_reg_bank for the ABI versions. Windows
++// pads the array and rounds up, and Linux's array is already 16-byte aligned.
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern __declspec(thread) unsigned char port_tls_vmx_regs[];
++#ifdef __cplusplus
++}
++#endif
++PORT_VMX_INLINE unsigned char *port_vmx_register(int reg)
++{
++    __UINTPTR_TYPE__ base = ((__UINTPTR_TYPE__)port_tls_vmx_regs + 15u) & ~(__UINTPTR_TYPE__)15u;
++    return (unsigned char *)base + (reg & 127) * 16;
++}
++#define __VMXGetReg(reg) port_vmx_load16(port_vmx_register(reg))
++#define __VMXSetReg(reg, val) port_vmx_store16(port_vmx_register(reg), (val))
++
++#ifdef PORT_ARM64
++#define __vperm(a, b, c) port_vmx_vperm((a), (b), (c))
++#endif
++
+ #define __vaddfp(a, b) port_vmx_vaddfp((a), (b))
+ #define __vsubfp(a, b) port_vmx_vsubfp((a), (b))
+ #define __vmulfp(a, b) port_vmx_vmulfp((a), (b))
+@@ -578,4 +652,5 @@ static inline __vector4 port_vmx_vctsxs(__vector4 VRB, unsigned int scale)
+ #endif /* !PORT_VMX128_IMPL */
+ #endif /* HALO3_64BIT */
+ 
++#undef PORT_VMX_INLINE
+ #endif
+diff --git a/port/sdk/kernel/xapi_system.c b/port/sdk/kernel/xapi_system.c
+index b83f440..70efbfc 100644
+--- a/port/sdk/kernel/xapi_system.c
++++ b/port/sdk/kernel/xapi_system.c
+@@ -258,58 +258,61 @@ port_xbox_krnl_version XboxKrnlVersion = { 2, 0, 0x17f2, 0 };
+ // source alignment (the game's names: restricted_memory_copy_aligned_blocks / _unaligned_blocks). They copy
+ // `size` bytes, a multiple of 128, between buffers that do not overlap.
+ #if defined(__linux__)
++#include <errno.h>
+ #include <linux/futex.h>
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdlib.h>
+ #include <sys/syscall.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #define PORT_MIRROR_COPY_MAX_HELPERS 7
+ #define PORT_MIRROR_COPY_MIN_BYTES (256u * 1024u)
++#define PORT_MIRROR_CHUNK_BYTES (64u * 1024u)
+ 
+ static struct {
+     volatile int init_state; // 0 = uninit, 1 = initing, 2 = ready
+     int num_helpers;
+     volatile int active;
+-    uint32_t gen;
++    uint32_t unclaimed;
+     uint32_t remaining;
+-    uint32_t sleepers;
+     unsigned char *dst;
+     const unsigned char *src;
+     unsigned int size;
+ } g_mirror_copy;
+ 
++// Reserve work before reading any part of the job. A late worker can miss a whole
++// publication or claim a chunk of a subsequent one. Either way, only a successful
++// acquire gives it access to the current buffers, until its release on remaining.
++static void mirror_copy_chunks(int worker)
++{
++    uint32_t n = __atomic_load_n(&g_mirror_copy.unclaimed, __ATOMIC_RELAXED);
++    while (n != 0) {
++        if (!__atomic_compare_exchange_n(&g_mirror_copy.unclaimed, &n, n - 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
++            continue;
++        const unsigned int start = (n - 1) * PORT_MIRROR_CHUNK_BYTES;
++        unsigned int len = g_mirror_copy.size - start;
++        if (len > PORT_MIRROR_CHUNK_BYTES)
++            len = PORT_MIRROR_CHUNK_BYTES;
++        __builtin_memcpy(g_mirror_copy.dst + start, g_mirror_copy.src + start, len);
++        if (__atomic_fetch_sub(&g_mirror_copy.remaining, 1u, __ATOMIC_RELEASE) == 1u) {
++            if (worker)
++                syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
++            return;
++        }
++        n = __atomic_load_n(&g_mirror_copy.unclaimed, __ATOMIC_RELAXED);
++    }
++}
++
+ static void *mirror_copy_worker(void *arg)
+ {
+-    const int id = (int)(intptr_t)arg; // 1 .. num_helpers
+-    uint32_t seen = 0;
++    (void)arg;
+     for (;;) {
+-        uint32_t gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
+-        if (gen == seen) {
+-            for (int spin = 0; spin < 256 && gen == seen; ++spin) {
+-                __builtin_ia32_pause();
+-                gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_ACQUIRE);
+-            }
+-            if (gen == seen) {
+-                __atomic_fetch_add(&g_mirror_copy.sleepers, 1u, __ATOMIC_SEQ_CST);
+-                while ((gen = __atomic_load_n(&g_mirror_copy.gen, __ATOMIC_SEQ_CST)) == seen)
+-                    syscall(SYS_futex, &g_mirror_copy.gen, FUTEX_WAIT_PRIVATE, seen, NULL, NULL, 0);
+-                __atomic_fetch_sub(&g_mirror_copy.sleepers, 1u, __ATOMIC_RELAXED);
+-            }
+-        }
+-        seen = gen;
+-        const unsigned int total = g_mirror_copy.size;
+-        const unsigned int total_threads = (unsigned int)(g_mirror_copy.num_helpers + 1);
+-        const unsigned int chunk = ((total / total_threads) + 127u) & ~127u;
+-        const unsigned int start = chunk * (unsigned int)id;
+-        if (start < total) {
+-            unsigned int len = total - start;
+-            if (id < g_mirror_copy.num_helpers && len > chunk)
+-                len = chunk;
+-            __builtin_memcpy(g_mirror_copy.dst + start, g_mirror_copy.src + start, len);
+-        }
+-        __atomic_fetch_sub(&g_mirror_copy.remaining, 1u, __ATOMIC_RELEASE);
++        // FUTEX_WAIT checks zero again atomically on entry. A racing publish
++        // either wakes us, makes the wait fail, or has already been claimed.
++        syscall(SYS_futex, &g_mirror_copy.unclaimed, FUTEX_WAIT_PRIVATE, 0, NULL, NULL, 0);
++        mirror_copy_chunks(1);
+     }
+     return NULL;
+ }
+@@ -336,7 +339,7 @@ static void mirror_copy_init(void)
+     int started = 0;
+     for (int i = 0; i < helpers; ++i) {
+         pthread_t th;
+-        if (pthread_create(&th, NULL, mirror_copy_worker, (void *)(intptr_t)(i + 1)) == 0) {
++        if (pthread_create(&th, NULL, mirror_copy_worker, NULL) == 0) {
+             pthread_detach(th);
+             ++started;
+         }
+@@ -358,21 +361,27 @@ static void restricted_memory_copy_parallel(void *destination, const void *sourc
+         __builtin_memcpy(destination, source, size);
+         return;
+     }
+-    const unsigned int total_threads = (unsigned int)(helpers + 1);
+-    const unsigned int chunk = ((size / total_threads) + 127u) & ~127u;
++    const uint32_t chunks = 1u + (size - 1u) / PORT_MIRROR_CHUNK_BYTES;
+     g_mirror_copy.dst = (unsigned char *)destination;
+     g_mirror_copy.src = (const unsigned char *)source;
+     g_mirror_copy.size = size;
+-    __atomic_store_n(&g_mirror_copy.remaining, (uint32_t)helpers, __ATOMIC_RELEASE);
+-    __atomic_fetch_add(&g_mirror_copy.gen, 1u, __ATOMIC_SEQ_CST);
+-    if (__atomic_load_n(&g_mirror_copy.sleepers, __ATOMIC_SEQ_CST) != 0)
+-        syscall(SYS_futex, &g_mirror_copy.gen, FUTEX_WAKE_PRIVATE, helpers, NULL, NULL, 0);
+-
+-    const unsigned int first_len = chunk < size ? chunk : size;
+-    __builtin_memcpy(destination, source, first_len);
+-
+-    while (__atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0)
++    __atomic_store_n(&g_mirror_copy.remaining, chunks, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_mirror_copy.unclaimed, chunks, __ATOMIC_RELEASE);
++    syscall(SYS_futex, &g_mirror_copy.unclaimed, FUTEX_WAKE_PRIVATE, helpers, NULL, NULL, 0);
++    mirror_copy_chunks(0);
++
++    // Join every chunk (including any in flight on a preempted worker) before
++    // allowing the game to fix up the mirror or the next job to reuse the slot.
++    for (int spin = 0; spin < 256 && __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE) != 0; ++spin)
+         __builtin_ia32_pause();
++    // A stale count or an interrupted wait can set errno even when the copy succeeds.
++    const int saved_errno = errno;
++    // Recheck after 1 ms in case the last worker stopped between decrement and wake.
++    static const struct timespec wait_timeout = {0, 1000000};
++    uint32_t left;
++    while ((left = __atomic_load_n(&g_mirror_copy.remaining, __ATOMIC_ACQUIRE)) != 0)
++        syscall(SYS_futex, &g_mirror_copy.remaining, FUTEX_WAIT_PRIVATE, left, &wait_timeout, NULL, 0);
++    errno = saved_errno;
+     __atomic_store_n(&g_mirror_copy.active, 0, __ATOMIC_RELEASE);
+ }
+ #endif
+diff --git a/port/sdk/vmx/ppc_intrinsics.c b/port/sdk/vmx/ppc_intrinsics.c
+index 717c0fb..db386f7 100644
+--- a/port/sdk/vmx/ppc_intrinsics.c
++++ b/port/sdk/vmx/ppc_intrinsics.c
+@@ -103,11 +103,11 @@ void *PORT_MS_ABI _blkmov(void *dst, const void *src, unsigned int size)
+     return __builtin_memmove(dst, src, size);
+ }
+ 
+-// Per-thread bank of 128 x 16-byte VMX registers for /QVMXReserve (__VMXGetReg / __VMXSetReg in Havok).
++// The inlined 64-bit VMX accesses and the out-of-line ABI use the same TLS bank.
+ #if defined(_WIN32)
+-static __declspec(thread) unsigned char port_tls_vmx_regs[128 * 16 + 16];
++__declspec(thread) unsigned char port_tls_vmx_regs[128 * 16 + 16];
+ #else
+-static __thread __attribute__((aligned(16))) unsigned char port_tls_vmx_regs[128 * 16];
++__thread __attribute__((aligned(16))) unsigned char port_tls_vmx_regs[128 * 16];
+ #endif
+ 
+ void *PORT_MS_ABI port_vmx_reg_bank(void)
+diff --git a/port/sdk/vmx/vmx128.cpp b/port/sdk/vmx/vmx128.cpp
+index e64a1e5..f633ff6 100644
+--- a/port/sdk/vmx/vmx128.cpp
++++ b/port/sdk/vmx/vmx128.cpp
+@@ -885,6 +885,9 @@ static inline void be_bytes(const __vector4 &a, const __vector4 &b, unsigned cha
+ 
+ __vector4 __vperm(__vector4 VRA, __vector4 VRB, __vector4 VRC)
+ {
++#if defined(PORT_ARM64) && defined(HALO3_64BIT)
++    return port_vmx_vperm(VRA, VRB, VRC);
++#else
+     unsigned char bytes[32];
+     be_bytes(VRA, VRB, bytes);
+     __vector4 out;
+@@ -894,6 +897,7 @@ __vector4 __vperm(__vector4 VRA, __vector4 VRB, __vector4 VRC)
+                    (unsigned int)bytes[(c >> 8) & 0x1fu] << 8 | (unsigned int)bytes[c & 0x1fu];
+     }
+     return out;
++#endif
+ }
+ 
+ // vsldoi: bytes SHB..SHB+15 of VRA:VRB in register (big-endian) byte order, like __vperm. A memcpy over the host words
+diff --git a/tu/ailibxbox/path.cpp b/tu/ailibxbox/path.cpp
+index e4cec48..817cee8 100644
+--- a/tu/ailibxbox/path.cpp
++++ b/tu/ailibxbox/path.cpp
+@@ -281,7 +281,9 @@ bool path_state_traverse(path_state *state)
+             if (cheapest_node->total_cost_estimate > state->best_x9c + 10.0f * (state->best_x98 < 5.0f ? 5.0f : state->best_x98))
+                 break;
+         }
+-        path_link links[100];
++        // Each link emitted by build_path_links_for_sector sets both sector
++        // fields, the source, point, vector and width flags before incrementing.
++        PORT_UNINITIALIZED path_link links[100];
+         short link_count = build_path_links_for_sector(cheapest_node, links, state);
+         for (short link_index = 0; link_index < link_count; link_index++)
+         {
+@@ -334,7 +336,7 @@ bool path_state_traverse(path_state *state)
+                 real_vector3d direction;
+                 ai_vector_from_points3d(&link->point, &state->goal.point, &direction);
+                 const real_vector3d *projection_vector = &link->vector;
+-                float fraction = dot_product3d(&direction, projection_vector) / magnitude_squared3d(&link->vector);
++                float fraction = dot_product3d(&direction, projection_vector) / length_squared;
+                 fraction = MIN(MAX(fraction, radius / length), 1.0f - radius / length);
+                 point_from_line3d(link->point.get_point(), &link->vector, fraction, &point.point);
+             }
+@@ -824,7 +826,7 @@ static __forceinline bool path_sector_walkable(short flags)
+     return (flags & 0x10) == 0 && (flags & 0x1000) == 0;
+ }
+ 
+-static __forceinline void path_link_set_segment(path_link *link, const real_point3d *start, const real_point3d *end, short reference_frame)
++static PORT_HOT_INLINE void path_link_set_segment(path_link *link, const real_point3d *start, const real_point3d *end, short reference_frame)
+ {
+     link->point.point = *start;
+     link->point.location[0] = reference_frame;
+@@ -848,7 +850,7 @@ short build_path_links_for_sector(const path_node *node, path_link *links, path_
+     c_sector_ref sector_ref = node->sector_ref;
+     short reference_frame = node->point.location[0];
+     short link_count = 0;
+-    pathfinding_sector *current_sector = path_start_sector(sector_ref);
++    pathfinding_sector *current_sector = &sectors[(short)sector_ref.sector_index];
+     bool walkable = path_sector_walkable(current_sector->flags);
+ 
+     short hint_index = current_sector->first_hint_index;
+@@ -879,8 +881,7 @@ short build_path_links_for_sector(const path_node *node, path_link *links, path_
+                         plink->sector_flags = sectors[sector_index].flags;
+                         const real_point3d *start = TAG_BLOCK_GET_ELEMENT(&data->vertices, link->start_vertex, real_point3d);
+                         const real_point3d *end = TAG_BLOCK_GET_ELEMENT(&data->vertices, link->end_vertex, real_point3d);
+-                        plink->point.set(start, reference_frame);
+-                        vector_from_points3d(start, end, &plink->vector);
++                        path_link_set_segment(plink, start, end, reference_frame);
+                         plink->narrow = TEST_BIT(link->flags, 5);
+                         plink->allow_narrow = true;
+                         link_count++;
+@@ -908,8 +909,7 @@ short build_path_links_for_sector(const path_node *node, path_link *links, path_
+                         plink->sector_flags = path_sector_get(marker_data, (short)marker_sector_index)->flags;
+                         const real_point3d *start = TAG_BLOCK_GET_ELEMENT(&marker_data->vertices, link->start_vertex, real_point3d);
+                         const real_point3d *end = TAG_BLOCK_GET_ELEMENT(&marker_data->vertices, link->end_vertex, real_point3d);
+-                        plink->point.set(start, reference_frame);
+-                        vector_from_points3d(start, end, &plink->vector);
++                        path_link_set_segment(plink, start, end, reference_frame);
+                         plink->narrow = false;
+                         plink->allow_narrow = false;
+                         link_count++;
+@@ -1063,8 +1063,7 @@ short build_path_links_for_sector(const path_node *node, path_link *links, path_
+                     plink->allow_narrow = false;
+                     const real_point3d *start = TAG_BLOCK_GET_ELEMENT(&data->vertices, link->start_vertex, real_point3d);
+                     const real_point3d *end = TAG_BLOCK_GET_ELEMENT(&data->vertices, link->end_vertex, real_point3d);
+-                    plink->point.set(start, reference_frame);
+-                    vector_from_points3d(start, end, &plink->vector);
++                    path_link_set_segment(plink, start, end, reference_frame);
+                     link_count++;
+                 }
+                 if (link_count == 100)
+diff --git a/tu/blamlibxbox/bsp3d.cpp b/tu/blamlibxbox/bsp3d.cpp
+index 14fdfc0..f2a45d6 100644
+--- a/tu/blamlibxbox/bsp3d.cpp
++++ b/tu/blamlibxbox/bsp3d.cpp
+@@ -3,7 +3,12 @@
+ // @address 0x9bc18 ?bsp3d_test_point@@YAJPBUbsp3d@@JPBTreal_point3d@@@Z
+ #include <ppcintrinsics.h>
+ 
++#if defined(__clang__) && defined(HALO3_64BIT)
++// Use the same header implementation locally, avoiding a call per node.
++#define REAL_MATH_PLANE_DISTANCE_LINKAGE static inline __attribute__((always_inline))
++#endif
+ #include "math/real_math.h"
++#undef REAL_MATH_PLANE_DISTANCE_LINKAGE
+ #include "physics/bsp3d.h"
+ #include "render/render_transparents.h"
+ #include "tag_files/tag_types.h"
+@@ -31,8 +36,10 @@ long bsp3d_test_point(const bsp3d *bsp, long unused, const real_point3d *point)
+         int front = (int)node.front_child;
+         __dcbt(BSP3D_CHILD_INDEX(back) * sizeof(bsp3d_node), nodes);
+         __dcbt(BSP3D_CHILD_INDEX(front) * sizeof(bsp3d_node), nodes);
++#if !defined(__clang__) || !defined(HALO3_64BIT)
+ // match: 0x9bc18: keeps the plane-distance call at 0x9bc78 inside the node loop.
+ #pragma inline_depth(0)
++#endif
+         child = plane3d_distance_to_point(&planes[node.plane], point) < 0.0f ? back : front;
+     } while (!BSP3D_CHILD_IS_LEAF(child));
+     return child != -1 ? BSP3D_CHILD_INDEX(child) : -1;
+diff --git a/tu/blamlibxbox/collision_bsp.cpp b/tu/blamlibxbox/collision_bsp.cpp
+index dae2b4d..49b31bf 100644
+--- a/tu/blamlibxbox/collision_bsp.cpp
++++ b/tu/blamlibxbox/collision_bsp.cpp
+@@ -28,6 +28,12 @@ struct test_vector_data
+     const real_vector3d *vector;
+     const s_collision_materials_extant_flags *materials;
+     collision_bsp_test_vector_result *result;
++#if defined(__clang__) && defined(HALO3_64BIT)
++    // One pair per coordinate: the ray's origin and direction are invariant
++    // across all splits. This is private traversal scratch, not a tag layout.
++    typedef float float_pair __attribute__((ext_vector_type(2)));
++    float_pair x, y, z;
++#endif
+     long leaf_index;
+     unsigned char leaf_type;
+     long plane_index;
+@@ -60,7 +66,7 @@ static __forceinline bool collision_bsp_surface_is_extant(const collision_bsp *b
+         return false;
+     return true;
+ }
+-static __forceinline long collision_bsp_bsp3d_node_get_child_index(const bsp3d_node *node, long child)
++static PORT_HOT_INLINE long collision_bsp_bsp3d_node_get_child_index(const bsp3d_node *node, long child)
+ {
+     return (long)(child ? node->front_child : node->back_child);
+ }
+@@ -296,47 +302,101 @@ bool collision_bsp_test_vector(unsigned long flags, const collision_bsp *bsp, co
+     data.leaf_index = NONE;
+     data.leaf_type = 0;
+     data.plane_index = NONE;
++#if defined(__clang__) && defined(HALO3_64BIT)
++    data.x = test_vector_data::float_pair{ point->x, vector->i };
++    data.y = test_vector_data::float_pair{ point->y, vector->j };
++    data.z = test_vector_data::float_pair{ point->z, vector->k };
++#endif
+     bool hit = collision_bsp_test_vector_recursive(&data, 0, 0.0f, PIN(max_t, 0.0f, 1.0f));
+     return hit;
+ }
+ 
++static bool collision_bsp_test_vector_leaf(test_vector_data *data, const real_plane3d *planes, long node_index, float t0);
++
+ // @address 0x2b2f50 ?collision_bsp_test_vector_recursive@@YA_NPAUtest_vector_data@@JMM@Z
+ bool collision_bsp_test_vector_recursive(test_vector_data *data, long node_index, float t0, float t1)
+ {
+-    while (!(node_index & (1 << 23)))
++    const bsp3d_node *nodes = (const bsp3d_node *)data->bsp->bsp3d_nodes.address;
++    const real_plane3d *planes = (const real_plane3d *)data->bsp->planes.address;
++    // A recursive near-child call only needs these four values on return.
++    // Keep a few splits locally. If full, solve the next subtree in another
++    // frame, so there is no new limit on BSP depth.
++    struct pending_split
++    {
++        long far_child, plane_index;
++        float t, end;
++    };
++    enum { k_local_splits = 16 };
++    PORT_UNINITIALIZED pending_split pending[k_local_splits];
++    int depth = 0;
++    for (;;)
+     {
+-        const bsp3d_node *node = &((const bsp3d_node *)data->bsp->bsp3d_nodes.address)[node_index & 0x7fffff];
+-        const real_plane3d *plane = &((const real_plane3d *)data->bsp->planes.address)[(short)node->plane];
++        while (!(node_index & (1 << 23)))
++        {
++            const bsp3d_node *node = &nodes[node_index & 0x7fffff];
++            const real_plane3d *plane = &planes[(short)node->plane];
++#if defined(__clang__) && defined(HALO3_64BIT)
++            // Two independent dot products. As in real_math.h, round the three
++            // products, then add x+y, then z. Only the origin subtracts plane.d.
++            const test_vector_data::float_pair dots =
++                (data->x * plane->n.i + data->y * plane->n.j) + data->z * plane->n.k;
++            float distance = dots[0] - plane->d;
++            float dot = dots[1];
++#else
+ // match: 0x2b2f50: keeps the plane-distance call at 0x2b2fac before the two segment distances.
+ #pragma inline_depth(0)
+-        float distance = plane3d_distance_to_point(plane, data->point);
+-        float dot = dot_product3d(data->vector, &plane->normal);
+-        float distance0 = distance + dot * t0;
+-        float distance1 = distance + dot * t1;
+-        bool front0 = distance0 >= 0.0f;
+-        bool front1 = distance1 >= 0.0f;
++            float distance = plane3d_distance_to_point(plane, data->point);
++            float dot = dot_product3d(data->vector, &plane->normal);
++#endif
++            float distance0 = distance + dot * t0;
++            float distance1 = distance + dot * t1;
++            bool front0 = distance0 >= 0.0f;
++            bool front1 = distance1 >= 0.0f;
+ 
+-        if (front0 != front1)
+-        {
+-            bool front = dot > 0.0f;
+-            float t = -distance / dot;
++            if (front0 != front1)
++            {
++                bool front = dot > 0.0f;
++                float t = -distance / dot;
++                pending_split &split = pending[depth++];
++                split.far_child = collision_bsp_bsp3d_node_get_child_index(node, front);
++                split.plane_index = (short)node->plane;
++                split.t = t;
++                split.end = t1;
++                node_index = collision_bsp_bsp3d_node_get_child_index(node, !front);
++                t1 = t;
++                if (depth == k_local_splits)
++                    break;
++            }
++            else
++            {
++                node_index = collision_bsp_bsp3d_node_get_child_index(node, front0);
++            }
++        }
+ 
+-            if (collision_bsp_test_vector_recursive(data, collision_bsp_bsp3d_node_get_child_index(node, !front), t0, t))
+-                return true;
++        bool hit = depth == k_local_splits
++            ? collision_bsp_test_vector_recursive(data, node_index, t0, t1)
++            : collision_bsp_test_vector_leaf(data, planes, node_index, t0);
++        if (hit)
++            return true;
+ 
+-            if (data->result->fraction <= t)
++        // Unwind misses in LIFO order. A clipped far child is a miss at
++        // that level, so resume the next enclosing split.
++        do {
++            if (!depth)
+                 return false;
++            --depth;
++        } while (data->result->fraction <= pending[depth].t);
+ 
+-            data->plane_index = (short)node->plane;
+-            node_index = collision_bsp_bsp3d_node_get_child_index(node, front);
+-            t0 = t;
+-        }
+-        else
+-        {
+-            node_index = collision_bsp_bsp3d_node_get_child_index(node, front0);
+-        }
++        const pending_split &split = pending[depth];
++        data->plane_index = split.plane_index;
++        node_index = split.far_child;
++        t0 = split.t;
++        t1 = split.end;
+     }
++}
+ 
++static bool collision_bsp_test_vector_leaf(test_vector_data *data, const real_plane3d *planes, long node_index, float t0)
++{
+     long leaf_index = -1;
+     unsigned char leaf_type = 3;
+     long test_leaf_index = -1;
+@@ -372,7 +432,7 @@ bool collision_bsp_test_vector_recursive(test_vector_data *data, long node_index
+             if ((!(surface->flags & 2) || !(data->flags & 8)) && (!(surface->flags & 8) || !(data->flags & 16)))
+             {
+                 data->result->fraction = t0;
+-                data->result->plane = &((const real_plane3d *)data->bsp->planes.address)[data->plane_index];
++                data->result->plane = &planes[data->plane_index];
+                 data->result->leaf_index = test_leaf_index;
+                 data->result->surface_index = surface_index;
+                 data->result->plane_index = surface->plane;
+diff --git a/tu/blamlibxbox/data.cpp b/tu/blamlibxbox/data.cpp
+index 367d64d..39a52d9 100644
+--- a/tu/blamlibxbox/data.cpp
++++ b/tu/blamlibxbox/data.cpp
+@@ -16,6 +16,7 @@
+ // @address 0x1ec830 ?data_set_new_base_address@@YAXPAPAUs_data_array@@PAU1@@Z
+ // @address 0xd61b0 data_iterator_next_with_flags
+ #include "memory/data.h"
++#include "cseries/port_optimization.h"
+ #include <ppcintrinsics.h>
+ 
+ 
+@@ -24,11 +25,36 @@
+ 
+ #define BIT_VECTOR_CLEAR(vector, index) ((vector)[(index) >> 5] &= ~(1 << ((index) & 31)))
+ 
++// Datum bitmaps contain whole 32-bit words, low index first. Complement the
++// bitmap for allocation. The first and last words can be only partly eligible.
++static PORT_HOT_INLINE long data_find_slot(const s_data_array *data, long index, bool vacant)
++{
++    if (index < 0)
++        return -1;
++    const long end = data->first_unallocated;
++    if (index >= end)
++        return -1;
++    const unsigned int *words = (const unsigned int *)data->in_use_bit_vector;
++    const unsigned int invert = vacant ? ~0u : 0u;
++    long i = index >> 5;
++    unsigned int bits = (words[i] ^ invert) & (~0u << (index & 31));
++    while (bits == 0) {
++        if (++i > ((end - 1) >> 5))
++            return -1;
++        bits = words[i] ^ invert;
++    }
++#if defined(__clang__)
++    long result = (i << 5) + __builtin_ctz(bits);
++#else
++    long result = (i << 5) + 31 - _CountLeadingZeros(bits & (0u - bits));
++#endif
++    return result < end ? result : -1;
++}
+ 
+ void *data_iterator_next(s_data_iterator *iterator)
+ {
+     s_data_array *data = iterator->data;
+-    long absolute_index = data_next_absolute_index(data, iterator->absolute_index + 1);
++    long absolute_index = data_find_slot(data, iterator->absolute_index + 1, false);
+     unsigned short *datum;
+     if (absolute_index != -1)
+     {
+@@ -69,16 +95,9 @@ void datum_delete(s_data_array *data, datum_index index)
+ long datum_new(s_data_array *data)
+ {
+     int result = -1;
+-    int absolute_index = -1;
+-    int index;
++    int absolute_index = data_find_slot(data, data->next_index, true);
+     int first_unallocated = data->first_unallocated;
+ 
+-    for (index = data->next_index; index < data->first_unallocated; index++) {
+-        if (!(((unsigned int *)data->in_use_bit_vector)[index >> 5] & (1 << (index & 31)))) {
+-            absolute_index = index;
+-            break;
+-        }
+-    }
+     if (absolute_index == -1 && first_unallocated < data->maximum_count)
+         absolute_index = first_unallocated;
+ 
+@@ -116,7 +135,7 @@ void *datum_try_and_get(const s_data_array *data, long datum_index)
+ 
+ long data_next_index(s_data_array *array, long index)
+ {
+-    long absolute_index = data_next_absolute_index(array, (index + 1) & 0xffff);
++    long absolute_index = data_find_slot(array, (index + 1) & 0xffff, false);
+     long result = -1;
+     if (absolute_index != -1)
+         result = (*(unsigned short *)(array->data + absolute_index * array->size) << 16) | absolute_index;
+@@ -125,31 +144,13 @@ long data_next_index(s_data_array *array, long index)
+ 
+ static __forceinline long data_next_index_with_flags(s_data_array *data, long index, long offset, unsigned char mask, unsigned char match)
+ {
+-    long result = -1;
+-    if (index < 0)
+-        return result;
+-    long size = 0;
+-    char *field = 0;
+-    long first_unallocated = data->first_unallocated;
+-    if (index < first_unallocated) {
+-        size = data->size;
+-        long element_offset = size * index;
+-        char *elements = data->data;
+-        unsigned int *in_use = (unsigned int *)data->in_use_bit_vector;
+-        field = elements + element_offset + offset;
+-        do {
+-            __dcbt(element_offset, elements);
+-            if (((1 << (index & 31)) & in_use[index >> 5]) != 0 &&
+-                (unsigned int)(*(unsigned char *)field & (unsigned char)mask) == (unsigned char)match) {
+-                result = index;
+-                break;
+-            }
+-            index++;
+-            element_offset += size;
+-            field += size;
+-        } while (index < first_unallocated);
++    while ((index = data_find_slot(data, index, false)) != -1) {
++        const unsigned char *field = (const unsigned char *)data->data + (ptrdiff_t)index * data->size + offset;
++        if ((*field & mask) == match)
++            break;
++        ++index;
+     }
+-    return result;
++    return index;
+ }
+ 
+ // @address 0xd61b0 data_iterator_next_with_flags
+@@ -159,7 +160,7 @@ extern "C" void *data_iterator_next_with_flags(s_data_iterator *iterator, long o
+     long absolute_index = data_next_index_with_flags(data, iterator->absolute_index + 1, offset, mask, match);
+     void *result;
+     if (absolute_index != -1) {
+-        unsigned short *datum = (unsigned short *)(data->data + absolute_index * data->size);
++        unsigned short *datum = (unsigned short *)(data->data + (ptrdiff_t)absolute_index * data->size);
+         iterator->absolute_index = absolute_index;
+         iterator->index = (*datum << 16) | absolute_index;
+         result = datum;
+@@ -341,28 +342,10 @@ void data_set_new_base_address(s_data_array **out, s_data_array *block)
+ }
+ 
+ // 0x1ec7b0
+-static __forceinline bool data_in_use_bit_test(const unsigned long *vector, long index)
+-{
+-    return (vector[(index) >> 5] & (1 << ((index) & 31))) != 0;
+-}
+-
+ // data_next_index: the first allocated datum at or after the absolute index, or -1.
+ long data_next_absolute_index(const s_data_array *data, long index)
+ {
+-    long result = -1;
+-    if (index >= 0 && index < data->first_unallocated) {
+-        unsigned long *in_use = (unsigned long *)data->in_use_bit_vector;
+-        char *elements = data->data;
+-        do {
+-            __dcbt(index * data->size, elements);
+-            if (data_in_use_bit_test(in_use, index)) {
+-                result = index;
+-                break;
+-            }
+-            index++;
+-        } while (index < data->first_unallocated);
+-    }
+-    return result;
++    return data_find_slot(data, index, false);
+ }
+ 
+ // @address 0x1ec360 data_initialize_header
+diff --git a/tu/blamlibxbox/matrix_math.cpp b/tu/blamlibxbox/matrix_math.cpp
+index b796b92..9b8133f 100644
+--- a/tu/blamlibxbox/matrix_math.cpp
++++ b/tu/blamlibxbox/matrix_math.cpp
+@@ -92,13 +92,30 @@ real_matrix3x3 *matrix3x3_rotation_from_quaternion(real_matrix3x3 *matrix, const
+     return matrix;
+ }
+ 
++// Each group of four selectors in matrix_math_product_permutes copies a
++// whole word. Pack the four xyz triples as three consecutive 16-byte stores.
++static PORT_HOT_INLINE void matrix_math_store_product_vectors(
++    real_matrix4x3 *result, __vector4 forward, __vector4 left, __vector4 up, __vector4 position)
++{
++#if defined(__clang__) && defined(HALO3_64BIT)
++    const port_v4su f = port_vmx_to_v4su(forward), l = port_vmx_to_v4su(left);
++    const port_v4su u = port_vmx_to_v4su(up), p = port_vmx_to_v4su(position);
++    __vector4 out_forward = port_vmx_from_v4su(__builtin_shufflevector(f, l, 0, 1, 2, 4));
++    __vector4 out_left = port_vmx_from_v4su(__builtin_shufflevector(l, u, 1, 2, 4, 5));
++    __vector4 out_up = port_vmx_from_v4su(__builtin_shufflevector(u, p, 2, 4, 5, 6));
++#else
++    __vector4 out_forward = __vperm(forward, left, __lvx(matrix_math_product_permutes[0], 0));
++    __vector4 out_left = __vperm(left, up, __lvx(matrix_math_product_permutes[1], 0));
++    __vector4 out_up = __vperm(up, position, __lvx(matrix_math_product_permutes[2], 0));
++#endif
++    __storeunalignedvector(out_forward, &result->rotation.forward);
++    __storeunalignedvector(out_left, &result->rotation.left.j);
++    __storeunalignedvector(out_up, &result->rotation.up.k);
++}
++
+ // matrix4x3_multiply
+ extern "C" void matrix4x3_compute_product(const real_matrix4x3 *matrix1, const real_matrix4x3 *matrix2, real_matrix4x3 *result)
+ {
+-    __vector4 permute_forward = __lvx(matrix_math_product_permutes[0], 0);
+-    __vector4 permute_left = __lvx(matrix_math_product_permutes[1], 0);
+-    __vector4 permute_up = __lvx(matrix_math_product_permutes[2], 0);
+-
+     __vector4 m1_scale_forward = __loadunalignedvector(&matrix1->scale);
+     __vector4 m2_scale_forward = __loadunalignedvector(&matrix2->scale);
+     __vector4 m2_left = __loadunalignedvector(&matrix2->rotation.left);
+@@ -123,13 +140,8 @@ extern "C" void matrix4x3_compute_product(const real_matrix4x3 *matrix1, const r
+         __vmaddfp(m1_left, __vspltw(m2_position, 2), __vmulfp(m1_forward, __vspltw(m2_position, 1))));
+     position = __vmaddfp(position, m1_scale, m1_position);
+ 
+-    __vector4 out_forward = __vperm(forward, left, permute_forward);
+-    __vector4 out_left = __vperm(left, up, permute_left);
+-    __vector4 out_up = __vperm(up, position, permute_up);
+     __stvewx(scale, &result->scale, 0);
+-    __storeunalignedvector(out_forward, &result->rotation.forward);
+-    __storeunalignedvector(out_left, &result->rotation.left.j);
+-    __storeunalignedvector(out_up, &result->rotation.up.k);
++    matrix_math_store_product_vectors(result, forward, left, up, position);
+ }
+ 
+ real_point3d *matrix4x3_inverse_transform_point(const real_matrix4x3 *matrix, const real_point3d *point, real_point3d *result)
+@@ -830,17 +842,12 @@ extern "C" void matrix4x3_multiply_by_orientation(const real_matrix4x3 *matrix,
+     __vector4 up = __vmaddfp(matrix_up, __vsubfp(one, __vaddfp(ii, jj)),
+         __vmaddfp(matrix_left, __vsubfp(jk, wi),
+         __vmulfp(scale_forward, __vaddfp(ik, wj))));
+-    __vector4 out_forward = __vperm(forward, left, __lvx(matrix_math_product_permutes[0], 0));
+-    __vector4 out_left = __vperm(left, up, __lvx(matrix_math_product_permutes[1], 0));
+     __vector4 position = __vmaddfp(matrix_up, __vspltw(translation_scale, 2),
+         __vmaddfp(matrix_left, __vspltw(translation_scale, 1),
+         __vmulfp(scale_forward, __vspltw(translation_scale, 0))));
+     __vector4 matrix_position = __vpermwi(__loadunalignedvector(&matrix->rotation.up.k), VPERMWI_CONST(1, 2, 3, 0));
+     position = __vmaddfp(position, matrix_scale, matrix_position);
+-    __vector4 out_up = __vperm(up, position, __lvx(matrix_math_product_permutes[2], 0));
+-    __storeunalignedvector(out_forward, &result->rotation.forward);
+-    __storeunalignedvector(out_left, &result->rotation.left.j);
+-    __storeunalignedvector(out_up, &result->rotation.up.k);
++    matrix_math_store_product_vectors(result, forward, left, up, position);
+ }
+ 
+ void matrix4x3_identity(real_matrix4x3 *matrix)
+diff --git a/tu/blamlibxbox/structures.cpp b/tu/blamlibxbox/structures.cpp
+index 4dd1204..159c4ba 100644
+--- a/tu/blamlibxbox/structures.cpp
++++ b/tu/blamlibxbox/structures.cpp
+@@ -350,16 +350,18 @@ long structure_clusters_in_sphere(s_cluster_reference cluster_reference, const r
+             structures_cluster_marker_begin();
+             structure_bsp *bsp;
+             const collision_bsp *bsp3d;
+-            c_static_stack<s_cluster_reference, 4096> pending;
++            // The LIFO only reads entries below pending_count. Keep its backing
++            // array separate so the stack constructor cannot clear all 4096 slots.
++            PORT_UNINITIALIZED s_cluster_reference pending[4096];
++            long pending_count = 0;
+             long bsp_index = -1;
+             for (long i = 0; i < connected.m_count; ++i) {
+                 s_cluster_reference connected_reference = connected.m_elements[i];
+                 structures_cluster_mark(connected_reference);
+-                pending.push_back(connected_reference);
++                pending[pending_count++] = connected_reference;
+             }
+-            while (!pending.empty()) {
+-                s_cluster_reference current = *pending.get_top();
+-                pending.pop();
++            while (pending_count != 0) {
++                s_cluster_reference current = pending[--pending_count];
+                 if (current.bsp_index != bsp_index) {
+                     bsp_index = current.bsp_index;
+                     bsp = structures_bsp_get(bsp_index);
+@@ -376,7 +378,7 @@ long structure_clusters_in_sphere(s_cluster_reference cluster_reference, const r
+                             s_cluster_reference connected_reference = connected.m_elements[i];
+                             if (structures_cluster_unmarked(connected_reference)) {
+                                 structures_cluster_mark(connected_reference);
+-                                pending.push_back(connected_reference);
++                                pending[pending_count++] = connected_reference;
+                             }
+                         }
+                     }
+@@ -391,7 +393,7 @@ long structure_clusters_in_sphere(s_cluster_reference cluster_reference, const r
+                         sphere_intersects_cluster_portal((const cluster_portal *)portal, bsp3d, center, radius))
+                     {
+                         structures_cluster_mark(adjacent);
+-                        pending.push_back(adjacent);
++                        pending[pending_count++] = adjacent;
+                     }
+                 }
+             }
+diff --git a/tu/blamlibxbox/tag_resource_cache_external_access.cpp b/tu/blamlibxbox/tag_resource_cache_external_access.cpp
+index 2a17e83..9dce156 100644
+--- a/tu/blamlibxbox/tag_resource_cache_external_access.cpp
++++ b/tu/blamlibxbox/tag_resource_cache_external_access.cpp
+@@ -1,6 +1,7 @@
+ // blamlibxbox/tag_resource_cache_external_access.obj: from the records 0x85070 0x850d0 0x855f0 0x87dd8 0x87f58 0x88058 0x140aa8 0x140c38 0x140d00 0x1afc20 0x21c7f0 0x21c970 0x21cb40 0x21cbb8 0x21cc40 0x21cca0 0x21cd60 0x21cd70 0x21cd80 0x21ce40 0x21cf58 0x21d0c8 0x21d3f8 0x21d5e0 0x21d6c0 0x21d818 0x21d948 0x21d9b0 0x21da90 0x21db60 0x21dbd8 0x21dce0 0x21dd50 0x21ddc0 0x21deb0 0x21dfe0 0x21e0f0 0x21e1f8 0x21e378 0x21e498 0x21e510 0x21e608 0x21e648 0x21e910 0x21ea38 0x21eb10 0x21ebf0 0x21ed10 0x21f6e0 0x2aee30
+ // @flags /TP /O2 /Oc /noGL
+ #include "cache/tag_resource_cache_address_cache.h"
++#include "cseries/port_optimization.h"
+ #include "memory/data_types.h"
+ #include "cache/tag_resource_external_access_hash_table.h"
+ #include "cache/tag_resource_external_access_state.h"
+@@ -254,27 +255,30 @@ void c_tag_resource_cache_new::verify_all_required_resources_available() {
+ // 0x87f58
+ 
+ 
++// Same 32-bit wrapping sum and absolute value for insertion and lookup.
++// The magnitude of INT_MIN is representable here and maps to bucket zero.
++static PORT_HOT_INLINE unsigned int tag_resource_cache_bucket(long first, long second, long third)
++{
++    unsigned int sum = (unsigned int)first * 3307u + (unsigned int)third * 337u + (unsigned int)second * 3u;
++    return ((sum & 0x80000000u) ? 0u - sum : sum) & 8191u;
++}
++
+ // 0x140aa8
+ // @address 0x140aa8 tag_resource_cache_hash_find
+ inline long tag_resource_cache_hash_find(s_tag_resource_cache_external_access_hash_table *table, long first, long second, long third) {
+-    long result = -1;
+-    long bucket = abs(first * 3307 + third * 337 + second * 3) % 8192;
+-    long probe = bucket;
++    const unsigned int bucket = tag_resource_cache_bucket(first, second, third);
+     long remaining = table->bucket_counts[bucket];
+-    long iterations = 0;
+-    while (remaining > 0 && result == -1) {
++    // Retain the original post-increment guard (iterations++ > 8192).
++    for (unsigned int i = 0; remaining > 0 && i < 8194u; ++i) {
++        const unsigned int probe = (bucket + i) & 8191u;
+         if (table->slot_buckets[probe] == bucket) {
+-            remaining--;
+-            if (table->keys[probe].first == first && table->keys[probe].second == second && table->keys[probe].third == third) {
+-                result = probe;
+-            }
+-        }
+-        probe = (probe + 1) % 8192;
+-        if (iterations++ > 8192) {
+-            break;
++            --remaining;
++            const s_tag_resource_cache_external_access_key &key = table->keys[probe];
++            if (key.first == first && key.second == second && key.third == third)
++                return probe;
+         }
+     }
+-    return result;
++    return -1;
+ }
+ 
+ // 0x140d00
+@@ -289,12 +293,13 @@ void tag_resource_cache_set_bits_from_range(s_ranges *object, int index, s_bit_v
+     int offset = get_range_offset(object, index, &count);
+     if (count > 0) {
+         unsigned long *bits = storage.bits;
+-        do {
+-            --count;
+-            int *&indices = object->indices;
+-            int bit = (unsigned short)indices[offset++];
+-            bits[bit >> 5] |= 1 << (bit & 31);
+-        } while ((unsigned)count != 0);
++        const int *indices = object->indices + offset;
++        // Walk the immutable index list in order. Consecutive entries may
++        // target the same output word, so keep each read-modify-write.
++        for (int i = 0; i < count; ++i) {
++            unsigned int bit = (unsigned short)indices[i];
++            bits[bit >> 5] |= 1ul << (bit & 31);
++        }
+     }
+ }
+ 
+@@ -364,8 +369,8 @@ static __forceinline long tag_resource_external_access_make_key(long value, long
+ static __forceinline bool tag_resource_external_access_test_bit(const unsigned long *bits, long bit) {
+     return (bits[bit >> 5] & (1UL << (bit & 31))) != 0;
+ }
+-static __forceinline void tag_resource_external_access_set_bit(unsigned long *bits, long bit) {
+-    bits[bit >> 5] |= 1 << (bit & 31);
++static PORT_HOT_INLINE void tag_resource_external_access_set_bit(unsigned long *bits, long bit) {
++    bits[bit >> 5] |= 1ul << (bit & 31);
+ }
+ // @address 0x21cc40 ?set_active_slot@c_tag_resource_cache_controller_demand_collector@@UAAXJ@Z
+ void c_tag_resource_cache_controller_demand_collector::set_active_slot(long index) {
+@@ -953,7 +958,7 @@ long tag_resource_cache_new_group_entry(s_tag_resource_cache_group_hash_table *t
+ inline long tag_resource_cache_hash_insert(s_tag_resource_cache_external_access_hash_table *table, long first, long second, long third) {
+     long result = -1;
+     if (table->count < 8192) {
+-        long bucket = abs(first * 3307 + third * 337 + second * 3) % 8192;
++        long bucket = tag_resource_cache_bucket(first, second, third);
+         long probe = bucket;
+         long remaining = table->bucket_counts[bucket];
+         while (remaining > 0) {
+@@ -1655,8 +1660,8 @@ void tag_resource_cache_get_or_add_group(s_tag_resource_cache_external_access_st
+     }
+ }
+ 
+-static __forceinline bool tag_resource_external_access_test_bit_short(const unsigned long *bits, int bit) {
+-    return ((1 << (bit & 31)) & bits[bit >> 5]) != 0;
++static PORT_HOT_INLINE bool tag_resource_external_access_test_bit_short(const unsigned long *bits, int bit) {
++    return ((1ul << (bit & 31)) & bits[bit >> 5]) != 0;
+ }
+ static __forceinline s_tag_resource_index_buffer tag_resource_external_access_index_buffer(const s_ranges *ranges)
+ {
+diff --git a/tu/blamlibxbox/water_physics.cpp b/tu/blamlibxbox/water_physics.cpp
+index 08ab8a4..a5082b3 100644
+--- a/tu/blamlibxbox/water_physics.cpp
++++ b/tu/blamlibxbox/water_physics.cpp
+@@ -189,12 +189,13 @@ bool water_physics_test_sphere(bool point_test, const real_point3d *point, float
+         if (design && design->water_mopp_codes.count)
+         {
+             const phys_bvh_bytecode *mopp_code = TAG_BLOCK_GET_ELEMENT(&design->water_mopp_codes, 0, const phys_bvh_bytecode);
+-            phys_inline_array<phys_bvh_primitive_info, 1024> hits;
+-            phys_array<phys_bvh_primitive_info> *hit_array = &hits;
++            // add_cast_hit writes the ID of each entry before it can be read.
++            PORT_UNINITIALIZED phys_bvh_primitive_info storage[1024];
++            phys_array<phys_bvh_primitive_info> hits(storage, 0, 1024);
+             phys_vec4 center;
+             water_physics_vector4_from_point3d(&center, point);
+             phys_sphere sphere(center, radius);
+-            phys_bvh_sphere_vm_query_sphere(mopp_code, sphere, hit_array);
++            phys_bvh_sphere_vm_query_sphere(mopp_code, sphere, &hits);
+             if (radius != 0.0f || point_test)
+             {
+                 for (long hit_index = 0; hit_index < hits.getSize(); hit_index++)
+@@ -361,7 +362,8 @@ bool water_physics_test_vector(const real_point3d *point, const real_vector3d *v
+         {
+             phys_bvh_ray_vm machine;
+             const phys_bvh_bytecode *code = TAG_BLOCK_GET_ELEMENT(&design->water_mopp_codes, 0, const phys_bvh_bytecode);
+-            phys_inline_array<phys_bvh_primitive_info, 1024> hits;
++            PORT_UNINITIALIZED phys_bvh_primitive_info storage[1024];
++            phys_array<phys_bvh_primitive_info> hits(storage, 0, 1024);
+             phys_vec4 from, to;
+             real_point3d endpoint;
+             water_physics_ray_point_from_line(point, vector, 1.0f, &endpoint);
+diff --git a/tu/hkconstraintsolver/hkPoweredChainSolverUtil.cpp b/tu/hkconstraintsolver/hkPoweredChainSolverUtil.cpp
+index c933928..7327491 100644
+--- a/tu/hkconstraintsolver/hkPoweredChainSolverUtil.cpp
++++ b/tu/hkconstraintsolver/hkPoweredChainSolverUtil.cpp
+@@ -25,7 +25,7 @@
+ #include "phys/phys_mat6_copy_inl.h"
+ 
+ // match: 0x664f20, 0x665238, 0x665638: build the scalar splat as one expression; the shared constructor assigns twice.
+-static __forceinline phys_simd_scalar phys_powered_chain_util_simd_scalar(const float &x) { return phys_simd_scalar(__vspltw(__lvlx(&x, 0), 0)); }
++static __forceinline phys_simd_scalar phys_powered_chain_util_simd_scalar(const float &x) { return phys_simd_scalar(phys_load_scalar_splat(&x)); }
+ 
+ 
+ 
+@@ -339,7 +339,7 @@ static __forceinline phys_simd_scalar chain_ang_dv0_user_tau_madd(const phys_2an
+     __VMXSetReg(85, lin_ang_jac.m_ang_jacobian[1].m_simd_quad);
+     __vector4 chain_sum_ang_a = mA.get_sum_ang_vel().m_simd_quad;
+     __vector4 chain_sum_ang_b = mB.get_sum_ang_vel().m_simd_quad;
+-    __vector4 t = __vspltw(__lvlx(&tau, 0), 0);
++    __vector4 t = phys_load_scalar_splat(&tau);
+     phys_simd_scalar d = phys_powered_chain_util_simd_scalar(damping);
+     __vector4 tf = __vmulfp(t, factor.m_simd_quad);
+     __vector4 j0 = __VMXGetReg(84);
+@@ -475,7 +475,7 @@ static __forceinline phys_simd_scalar chain_ang_dv0_user_tau_split(const phys_2a
+     __VMXSetReg(85, lin_ang_jac.m_ang_jacobian[1].m_simd_quad);
+     __vector4 chain_sum_ang_a = mA.get_sum_ang_vel().m_simd_quad;
+     __vector4 chain_sum_ang_b = mB.get_sum_ang_vel().m_simd_quad;
+-    __vector4 t = __vspltw(__lvlx(&tau, 0), 0);
++    __vector4 t = phys_load_scalar_splat(&tau);
+     phys_vec4 factor;
+     factor.set_broadcast(info.m_inv_integrate_vel_factor, 0);
+     __vector4 tf = __vmulfp(t, factor.m_simd_quad);
+diff --git a/tu/hkconstraintsolver/hkSolver.cpp b/tu/hkconstraintsolver/hkSolver.cpp
+index 9135a14..747896c 100644
+--- a/tu/hkconstraintsolver/hkSolver.cpp
++++ b/tu/hkconstraintsolver/hkSolver.cpp
+@@ -675,11 +675,11 @@ namespace phys_solver
+         __vector4 chain_sum_ang_b = mB.m_scratch_1.m_simd_quad;
+         __vector4 ang_a = __vsubfp(__VMXGetReg(87), chain_sum_ang_a);
+         __vector4 ang_b = __vsubfp(__VMXGetReg(90), chain_sum_ang_b);
+-        __vector4 tau_splat = __vspltw(__lvlx(&tau, 0), 0);
++        __vector4 tau_splat = phys_load_scalar_splat(&tau);
+         __vector4 f = __vspltw(info.m_inv_integrate_vel_factor.m_simd_quad, 0);
+         __vector4 tf = __vmulfp(tau_splat, f);
+-        __vector4 damping_splat = __vspltw(__lvlx(&damping, 0), 0);
+-        __vector4 rhs_splat = __vspltw(__lvlx(&rhs, 0), 0);
++        __vector4 damping_splat = phys_load_scalar_splat(&damping);
++        __vector4 rhs_splat = phys_load_scalar_splat(&rhs);
+         __vector4 d0 = __vmulfp(ang_a, __VMXGetReg(84));
+         __vector4 d1 = __vmulfp(ang_b, __VMXGetReg(85));
+         __vector4 sum0 = __vmulfp(chain_sum_ang_a, __VMXGetReg(84));
+@@ -705,11 +705,11 @@ namespace phys_solver
+         __vector4 ang_b = __vsubfp(__VMXGetReg(90), chain_sum_ang_b);
+         __VMXSetReg(84, lin_ang_jac.m_ang_jacobian[0].m_simd_quad);
+         __VMXSetReg(85, lin_ang_jac.m_ang_jacobian[1].m_simd_quad);
+-        __vector4 tau_splat = __vspltw(__lvlx(&tau, 0), 0);
++        __vector4 tau_splat = phys_load_scalar_splat(&tau);
+         __vector4 f = __vspltw(info.m_inv_integrate_vel_factor.m_simd_quad, 0);
+         __vector4 tf = __vmulfp(tau_splat, f);
+         __vector4 rr = __vmulfp(__VMXGetReg(85), tau_splat);
+-        __vector4 damping_splat = __vspltw(__lvlx(&damping, 0), 0);
++        __vector4 damping_splat = phys_load_scalar_splat(&damping);
+         __vector4 d0 = __vmulfp(ang_a, __VMXGetReg(84));
+         __vector4 d1 = __vmulfp(ang_b, __VMXGetReg(85));
+         __vector4 d = __vaddfp(d0, d1);
+diff --git a/tu/hkinternal/hk3AxisSweep.cpp b/tu/hkinternal/hk3AxisSweep.cpp
+index c56007c..04b5726 100644
+--- a/tu/hkinternal/hk3AxisSweep.cpp
++++ b/tu/hkinternal/hk3AxisSweep.cpp
+@@ -1464,8 +1464,21 @@ static __forceinline void phys_axis_sweep_compute_cur_dist(
+     axis_cur_dist.m_simd_quad = __vsel(axis_cur_dist.m_simd_quad, val, __lvx(k_phys_axis_sweep_select_masks[component], 0));
+ #endif
+ }
+-static __forceinline int phys_axis_sweep_min_component(const phys_vec4 &axis_cur_dist, float &min)
++static PORT_HOT_INLINE int phys_axis_sweep_min_component(const phys_vec4 &axis_cur_dist, float &min)
+ {
++#ifdef HALO3_64BIT
++    // Both stores below splat lane 0. In that lane the first rotation selects
++    // y and the second z. Preserve >= twice: ties take the later axis and
++    // unordered comparisons keep the current one, including its exact bits.
++    const float x = axis_cur_dist.m_simd_quad.v[0];
++    const float y = axis_cur_dist.m_simd_quad.v[1];
++    const float z = axis_cur_dist.m_simd_quad.v[2];
++    const bool take_y = x >= y;
++    const float xy = take_y ? y : x;
++    const bool take_z = xy >= z;
++    min = take_z ? z : xy;
++    return take_z ? 2 : (take_y ? 1 : 0);
++#else
+     __vector4 v = axis_cur_dist.m_simd_quad;
+     __vector4 i = __lvx(k_phys_axis_sweep_component_indices, 0);
+     __vector4 rot1_vec = __vpermwi(v, VPERMWI_CONST(1, 2, 0, 0));
+@@ -1489,6 +1502,7 @@ static __forceinline int phys_axis_sweep_min_component(const phys_vec4 &axis_cur
+     int sweep_min_index;
+     __stvewx(idx_sel2, &sweep_min_index, 0);
+     return sweep_min_index;
++#endif
+ }
+ // @address 0x67ef08 ?trace_ray@phys_axis_sweep@@UBAXABUphys_ray_cast_input@phys_broadphase@@PAVphys_broadphase_cast_collector@@H@Z
+ void phys_axis_sweep::trace_ray(const phys_ray_cast_input &ray_input, phys_broadphase_cast_collector *cast_collector_base, int collector_stride) const
+diff --git a/tu/objectslibxbox/object_broadphase.cpp b/tu/objectslibxbox/object_broadphase.cpp
+index 379927c..2ff164b 100644
+--- a/tu/objectslibxbox/object_broadphase.cpp
++++ b/tu/objectslibxbox/object_broadphase.cpp
+@@ -259,8 +259,11 @@ void object_broadphase_update_object(long object_index)
+             phys_aabb aabb;
+             object_calculate_broadphase_aabb(object_index, &aabb);
+             phys_broadphase_handle *handle = &object_broadphase_get()->handle_array.m_storage[datum_index_to_absolute_index(object_index)];
+-            phys_inline_array<phys_broadphase_handle_pair, 2048> added_pairs(0);
+-            phys_inline_array<phys_broadphase_handle_pair, 2048> removed_pairs(0);
++            // The sweep appends fully populated pairs. Give the same empty arrays
++            // caller-owned storage without clearing 64 KiB for each moving object.
++            PORT_UNINITIALIZED phys_broadphase_handle_pair added[2048], removed[2048];
++            phys_array<phys_broadphase_handle_pair> added_pairs(added, 0, 2048);
++            phys_array<phys_broadphase_handle_pair> removed_pairs(removed, 0, 2048);
+             object_broadphase_get()->get_sweep()->update_aabbs(&handle, &aabb, 1, added_pairs, removed_pairs);
+         }
+         havok_memory_allocator_unlock();
+@@ -350,7 +353,8 @@ void object_broadphase_add_object(long object_index, const s_object_broadphase_h
+             c_object_broadphase_handle *handle = &object_broadphase_get()->handle_array.m_storage[datum_index_to_absolute_index(object_index)];
+             phys_aabb aabb;
+             object_calculate_broadphase_aabb(object_index, &aabb);
+-            phys_inline_array<phys_broadphase_handle_pair, 2048> added_pairs(0);
++            PORT_UNINITIALIZED phys_broadphase_handle_pair added[2048];
++            phys_array<phys_broadphase_handle_pair> added_pairs(added, 0, 2048);
+             handle->m_object_index = object_index;
+             handle->m_data = *data;
+             object_broadphase_get()->get_sweep()->add_broadphase_object(handle, aabb, added_pairs);
+@@ -367,7 +371,8 @@ void object_broadphase_remove_object(long object_index)
+         havok_memory_allocator_lock();
+         {
+             c_object_broadphase_handle *handle = &object_broadphase_get()->handle_array.m_storage[datum_index_to_absolute_index(object_index)];
+-            phys_inline_array<phys_broadphase_handle_pair, 2048> removed_pairs(0);
++            PORT_UNINITIALIZED phys_broadphase_handle_pair removed[2048];
++            phys_array<phys_broadphase_handle_pair> removed_pairs(removed, 0, 2048);
+             object_broadphase_get()->get_sweep()->remove_broadphase_object(handle, removed_pairs);
+             handle->clear();
+         }

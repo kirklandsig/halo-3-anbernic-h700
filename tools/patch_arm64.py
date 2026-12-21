@@ -24,7 +24,11 @@ def sub(s, old, new, count=1, where=''):
     return s.replace(old, new)
 
 
+WRITTEN = set()  # files this run wrote (or found already right): their patched form, for apply_diff
+
+
 def write(rel, text, mode=None):
+    WRITTEN.add(rel)
     path = os.path.join(REPO, rel)
     old = open(path, newline='').read() if os.path.exists(path) else None
     if old != text:
@@ -639,6 +643,17 @@ patch('port/shaders/shader_pack.cpp',
 
 patch('port/sdk/d3d/vulkan_device.cpp',
       ('#include "vulkan_device.h"\n', '#include "vulkan_device.h"\n#if defined(__aarch64__)\n#include <arm_neon.h>\n#endif\n'),
+      # mesh_cull.h's boxes over memory the pager rewrites are made again
+      ('void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)\n{\n    if (record_remote()) {\n'
+       '        resource_touch_changed();\n        record_drop_export_hints();\n'
+       '        return record_dispatch([=] {\n            port_vk_memory_streamed(base, size);\n',
+       'extern "C" void PORT_MS_ABI port_mesh_memory_streamed(const void *base, uint32_t size); // (null_device.cpp)\n'
+       'static void memory_streamed(const void *base, uint32_t size);\n'
+       'void PORT_MS_ABI port_vk_memory_streamed(const void *base, uint32_t size)\n{\n'
+       '    if (base != 0 && size != 0)\n        port_mesh_memory_streamed(base, size);\n    memory_streamed(base, size);\n}\n'
+       'static void memory_streamed(const void *base, uint32_t size)\n{\n    if (record_remote()) {\n'
+       '        resource_touch_changed();\n        record_drop_export_hints();\n'
+       '        return record_dispatch([=] {\n            memory_streamed(base, size);\n'),
       # HALO3_TRACE_FRAME: the material's own registers too (c96..c107: diffuse/specular coefficients, tints, fresnel)
       ('            for (uint32_t c = 4; c <= 15; c += 4) {\n',
        '            for (uint32_t c = 4; c <= 107; c = c == 12 ? 96 : c + 4) {\n'),
@@ -1934,12 +1949,12 @@ patch('port/sdk/d3d/vulkan_device.cpp',
        '                    r->done = true;\n'),
       ('        record_drop_export_hints();\n'
        '        return record_dispatch([=] {\n'
-       '            port_vk_memory_streamed(base, size);\n'
+       '            memory_streamed(base, size);\n'
        '            record_finish_export_invalidation();\n'
        '        });\n',
        '        record_drop_export_hints();\n'
        '        return record_dispatch_async([=] {\n'
-       '            port_vk_memory_streamed(base, size);\n'
+       '            memory_streamed(base, size);\n'
        '            record_finish_export_invalidation();\n'
        '        });\n'),
       # GLES with a texture size cap (HALO3_GLES_TEXTURE_MAX, g_texture_cap_hint from gles_backend.cpp): the levels
@@ -2231,7 +2246,128 @@ patch('port/sdk/d3d/null_device.cpp',
       ('    if (gpu())\n        port_vk_present(0);\n',
        '    if (gpu())\n        port_vk_present(0);\n    else\n        port_null_frame_stats();\n'),
       ('    if (gpu())\n        port_vk_present(pFrontBuffer);\n',
-       '    if (gpu())\n        port_vk_present(pFrontBuffer);\n    else\n        port_null_frame_stats();\n'))
+       '    if (gpu())\n        port_vk_present(pFrontBuffer);\n    else\n        port_null_frame_stats();\n'),
+      # HALO3_MESH_CULL (mesh_cull.h): a mesh draw takes only the triangles whose boxes reach into the picture. The
+      # draw's op carries the mesh's vertex type (+ 1, bits 8..): the constants that place it are known at the replay.
+      ('void apply_draw(s_port_device *pd, DWORD primitive, DWORD start, DWORD count, INT base_vertex, DWORD indexed)\n{\n'
+       '    if (!live(pd) || direct_tile_predicated_out(pd))\n        return;\n    refresh_placed_resources(pd);\n',
+       '#include "mesh_cull.h"\n'
+       '// The triangles the last indexed draw would leave out (HALO3_MESH_CULL=2: draws everything, for a check against\n'
+       '// the rasterizer\'s own positions): the number of ranges kept, or ~0 for a draw that is not a mesh\'s.\n'
+       '} // namespace\n'
+       'extern "C" { uint32_t g_port_mesh_check[1 + 2 * k_mesh_ranges] = { ~0u }; }\n'
+       'extern "C" int __cdecl port_config_mesh_cull(void); // (port_config.c)\n'
+       'extern "C" float __cdecl port_config_mesh_lod(void);\nextern "C" float __cdecl port_config_part_pixels(void);\n'
+       '// The pager rewrote [base, base + size) (port_vk_memory_streamed; any thread)\n'
+       'extern "C" void PORT_MS_ABI port_mesh_memory_streamed(const void *base, uint32_t size)\n{\n'
+       '    mesh_lock();\n'
+       '    g_mesh_streamed[g_mesh_epoch % k_mesh_streamed].base = (const uint8_t *)base;\n'
+       '    g_mesh_streamed[g_mesh_epoch % k_mesh_streamed].size = size;\n'
+       '    __atomic_store_n(&g_mesh_epoch, g_mesh_epoch + 1u, __ATOMIC_RELEASE);\n'
+       '    mesh_unlock();\n}\n'
+       'namespace {\n'
+       'void mesh_stats_log()\n{\n'
+       '    const struct { const char *name; uint32_t value; } parts[] = {\n'
+       '        { "mesh cull: draws ", g_mesh_stats.draws }, { ", hidden ", g_mesh_stats.hidden }, { ", calls ", g_mesh_stats.calls },\n'
+       '        { ", K triangles ", g_mesh_stats.triangles / 1000u }, { ", K drawn ", g_mesh_stats.kept / 1000u },\n'
+       '        { ", boxed ", g_mesh_stats.built }, { ", simplified ", g_mesh_stats.simplified }, { ", parts ", g_mesh_entry_count } };\n'
+       '    char line[200];\n    uint32_t n = 0;\n'
+       '    for (const auto &part : parts) {\n'
+       '        for (const char *t = part.name; *t != 0;)\n            line[n++] = *t++;\n'
+       '        uint32_t digits = 1;\n'
+       '        for (uint32_t v = part.value; v >= 10u; v /= 10u)\n            digits++;\n'
+       '        uint32_t v = part.value;\n'
+       '        for (uint32_t d = digits; d-- != 0; v /= 10u)\n            line[n + d] = (char)(\'0\' + v % 10u);\n'
+       '        n += digits;\n    }\n'
+       '    line[n++] = \'\\n\';\n    line[n] = 0;\n'
+       '    port_write_error(line);\n'
+       '    memset(&g_mesh_stats, 0, sizeof(g_mesh_stats));\n}\n\n'
+       'void apply_draw(s_port_device *pd, DWORD primitive, DWORD start, DWORD count, INT base_vertex, DWORD indexed)\n{\n'
+       '    if (!live(pd) || direct_tile_predicated_out(pd))\n        return;\n    refresh_placed_resources(pd);\n'
+       '    static const int mesh_cull = port_config_mesh_cull();\n'
+       '    static const float mesh_lod = mesh_cull == 1 ? port_config_mesh_lod() : 0.0f;\n'
+       '    static const float part_pixels = mesh_cull == 1 ? port_config_part_pixels() : 0.0f;\n'
+       '    g_port_mesh_check[0] = ~0u;\n'
+       '    if ((indexed >> 8) != 0 && mesh_cull != 0) {\n'
+       '        s_mesh_range ranges[k_mesh_ranges];\n'
+       '        const s_mesh_small *small = 0;\n'
+       '        const uint32_t n = mesh_visible_ranges(pd->draw, &pd->device->m_Constants.VertexShaderF[0].x, (indexed >> 8) - 1u,\n'
+       '                                               primitive, start, count, base_vertex, part_pixels, mesh_lod, &small, ranges);\n'
+       '        const bool list = primitive == D3DPT_TRIANGLELIST;\n'
+       '        g_mesh_stats.draws++;\n'
+       '        g_mesh_stats.hidden += n == 0;\n'
+       '        g_mesh_stats.calls += n;\n'
+       '        g_mesh_stats.triangles += list ? count / 3u : count - 2u;\n'
+       '        for (uint32_t i = 0; i < n; i++)\n'
+       '            g_mesh_stats.kept += small != 0 ? small->count / 3u : ranges[i].count;\n'
+       '        if (g_mesh_stats.draws == 100000u)\n'
+       '            mesh_stats_log();\n'
+       '        if (small != 0) { // (the key: an index buffer of its own for the renderer, kept on the GPU)\n'
+       '            const s_port_vk_indices whole = pd->draw.indices;\n'
+       '            pd->draw.indices = { (const void *)((size_t)small->serial * 16u + ((size_t)0x4c4full << 40)), small->indices,\n'
+       '                                 small->count * 2u, 2u, 0, 0 };\n'
+       '            port_vk_draw(&pd->draw, take_draw_dirty(pd) | PORT_VK_DIRTY_IB, D3DPT_TRIANGLELIST, 0, small->count, base_vertex, 1, 0);\n'
+       '            pd->draw.indices = whole;\n'
+       '            pd->dirty_mask |= PORT_VK_DIRTY_IB;\n'
+       '            return;\n        }\n'
+       '        if (mesh_cull == 1) {\n'
+       '            for (uint32_t i = 0; i < n; i++)\n'
+       '                port_vk_draw(&pd->draw, take_draw_dirty(pd), primitive, start + ranges[i].first * (list ? 3u : 1u),\n'
+       '                             list ? ranges[i].count * 3u : ranges[i].count + 2u, base_vertex, 1, 0);\n'
+       '            return;\n'
+       '        }\n'
+       '        g_port_mesh_check[0] = n;\n'
+       '        memcpy(g_port_mesh_check + 1, ranges, n * sizeof(s_mesh_range));\n'
+       '    }\n'
+       '    indexed &= 0xffu;\n'),
+      ('void WINAPI D3DDevice_DrawVerticesUP(D3DDevice *pDevice,',
+       '// render_mesh.cpp\'s draws: D3DDevice_DrawIndexedVertices (base vertex 0) with the mesh\'s vertex type (mesh_cull.h)\n'
+       'extern "C" void __cdecl port_draw_mesh(D3DDevice *device, int primitive, unsigned int start, unsigned int count, int vertex_type)\n{\n'
+       '    if (!gpu())\n        return;\n'
+       '    s_port_device *pd = port_of(device);\n'
+       '    const DWORD indexed = 1u | (DWORD)(vertex_type + 1) << 8;\n'
+       '    if (recording_command(pd)) {\n'
+       '        if (DWORD *a = record(pd->recording, k_op_draw, 5)) {\n'
+       '            a[0] = (DWORD)primitive;\n            a[1] = start;\n            a[2] = count;\n'
+       '            a[3] = 0;\n            a[4] = indexed;\n        }\n        return;\n    }\n'
+       '    apply_draw(pd, (DWORD)primitive, start, count, 0, indexed);\n}\n\n'
+       'void WINAPI D3DDevice_DrawVerticesUP(D3DDevice *pDevice,'))
+# (the draw of a command buffer kept for an object, the characters' most of all; it is cut to what can be seen when the
+# buffer is run, so the buffer stays valid)
+patch('tu/graphicslibxbox/render_method_submit.cpp',
+      ('// @address 0x458438 render_method_submit_build_cached_entry\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" void __cdecl port_draw_mesh(D3DDevice *device, int primitive, unsigned int start, unsigned int count, int vertex_type);\n'
+       '#else\n'
+       '#define port_draw_mesh(device, primitive, start, count, vertex_type) \\\n'
+       '    D3DDevice_DrawIndexedVertices(device, primitive, 0, start, count)\n'
+       '#endif\n'
+       '// @address 0x458438 render_method_submit_build_cached_entry\n'),
+      ('            D3DDevice_DrawIndexedVertices(g_command_buffer_device, primitive, 0, range->start,\n'
+       '                D3DVERTEXCOUNT(primitive, count));\n',
+       '            port_draw_mesh(g_command_buffer_device, primitive, range->start,\n'
+       '                D3DVERTEXCOUNT(primitive, count), part->vertex_type);\n'))
+patch('tu/graphicslibxbox/render_mesh.cpp',
+      ('// @address 0x174580 render_mesh_part\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" void __cdecl port_draw_mesh(D3DDevice *device, int primitive, unsigned int start, unsigned int count, int vertex_type);\n'
+       '// c_rasterizer::draw_indexed_primitive with the mesh\'s vertex type (the H700 port draws only what can be seen)\n'
+       'static void render_mesh_draw(const c_rasterizer_index_buffer *indices, const s_mesh *mesh, long start, long count)\n{\n'
+       '    const bool strip = indices->get_primitive_type() == c_rasterizer_index_buffer::_primitive_type_triangle_strip;\n'
+       '    if (!strip && indices->get_primitive_type() != c_rasterizer_index_buffer::_primitive_type_triangle_list) {\n'
+       '        c_rasterizer::draw_indexed_primitive(indices, 0, 0, start, count);\n        return;\n    }\n'
+       '    c_rasterizer::get_device()->SetIndices(indices->get_d3d_buffer());\n'
+       '    port_draw_mesh(c_rasterizer::get_device(), strip ? D3DPT_TRIANGLESTRIP : D3DPT_TRIANGLELIST, start,\n'
+       '                   strip ? count : count / 3 * 3, mesh->vertex_type);\n}\n'
+       '#else\n'
+       '#define render_mesh_draw(buffer, mesh, start, count) \\\n'
+       '    c_rasterizer::draw_indexed_primitive(buffer, 0, resource->get_vertex_count(), start, count)\n'
+       '#endif\n\n'
+       '// @address 0x174580 render_mesh_part\n'),
+      ('c_rasterizer::draw_indexed_primitive(buffer, 0, resource->get_vertex_count(), start, last - start + 1);',
+       'render_mesh_draw(buffer, mesh, start, last - start + 1);'),
+      ('c_rasterizer::draw_indexed_primitive(buffer, 0, resource->get_vertex_count(), start, count);',
+       'render_mesh_draw(buffer, mesh, start, count);'))
 
 # HALO3_NO_UTILITY_DRIVE=1: no utility drive, as a console without a hard drive. The game then reads every map from
 # the disc (cache_files_windows_initialize: CACHE_FILES_OVERRIDE when g_utility_drive_mounted is 0) instead of copying
@@ -2378,7 +2514,7 @@ patch('port/tools/stubgen/main.odin',
 # (HALO3_RENDERER=gles; auto on aarch64 tries it first), and an fbdev window for the handhelds (no X11 or Wayland).
 
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src')
-GLES_FILES = ('gles_backend.cpp', 'gles_gl.cpp', 'gles_gl.h', 'gles_bcn.h', 'gles_etc.h')
+GLES_FILES = ('gles_backend.cpp', 'gles_gl.cpp', 'gles_gl.h', 'gles_bcn.h', 'gles_etc.h', 'mesh_cull.h')
 for name in GLES_FILES:
     write('port/sdk/d3d/' + name, open(os.path.join(SRC, name), newline='').read())
 
@@ -2554,6 +2690,29 @@ patch('port/sdk/runtime/port_config.c',
        '    }\n'
        'HANDHELD_SETTING(int, port_config_render_tier, (int)handheld_value("HALO3_RENDER_TIER", 1, 1, 4, number_of))\n'
        'HANDHELD_SETTING(int, port_config_motion_blur, (int)handheld_value("HALO3_MOTION_BLUR", 1, 0, 1, handheld_flag_of))\n'
+       '// HALO3_OBJECT_PIXELS: objects at least this wide in a picture of 360 lines stay, whatever the scales above say (up to\n'
+       '// the game\'s own distance; 0: off). HALO3_CINEMATIC_PIXELS: the same in cutscenes. Crates, weapons, equipment and\n'
+       '// other small things, of which there are many, stay from three times the width.\n'
+       'HANDHELD_SETTING(int, port_config_play_pixels, (int)handheld_value("HALO3_OBJECT_PIXELS", 12, 0, 200, number_of))\n'
+       'HANDHELD_SETTING(int, port_config_cinematic_pixels, (int)handheld_value("HALO3_CINEMATIC_PIXELS", 8, 0, 200, number_of))\n'
+       '// HALO3_OBJECT_TYPES: the object types that rule is for, a bit each (1 characters, 2 vehicles, 64 scenery, 128\n'
+       '// machines, 1024 crates, 4096 giants ...; 65536: also those without a distance of their own)\n'
+       'HANDHELD_SETTING(int, port_config_object_types, (int)handheld_value("HALO3_OBJECT_TYPES", 131071, 0, 131071, number_of))\n'
+       'PORT_MS_ABI float port_config_object_pixels(int cinematic, int object_type, int has_distance)\n{\n'
+       '    if ((unsigned)object_type >= 16u || (port_config_object_types() & (1 << object_type)) == 0 ||\n'
+       '        (!has_distance && (port_config_object_types() & 65536) == 0))\n'
+       '        return 0.0f;\n'
+       '    // characters, vehicles, scenery, machines and giants; (the projected sizes are in lines of 720)\n'
+       '    const int large = object_type == 0 || object_type == 1 || object_type == 6 || object_type == 7 || object_type == 12;\n'
+       '    return (float)(cinematic ? port_config_cinematic_pixels() : port_config_play_pixels()) * (large ? 2.0f : 6.0f);\n}\n'
+       '// HALO3_MESH_CULL (1: mesh draws take only the triangles that can reach the picture; 0: all; 2: all, and the choice\n'
+       '// is only recorded): mesh_cull.h\n'
+       'HANDHELD_SETTING(int, port_config_mesh_cull, (int)handheld_value("HALO3_MESH_CULL", 1, 0, 2, number_of))\n'
+       '// HALO3_MESH_LOD (hundredths of a pixel, 100 = one pixel; 0: off): the detail a small mesh keeps (mesh_cull.h)\n'
+       'HANDHELD_SETTING(float, port_config_mesh_lod, (float)handheld_value("HALO3_MESH_LOD", 100, 0, 400, number_of) / 100.0f)\n'
+       '// HALO3_PART_PIXELS (0: off, the default: no gain measured in the Covenant\'s opening, batch99): a part of a model\n'
+       '// whose box diagonal is smaller than this many pixels on the screen is not drawn (mesh_cull.h)\n'
+       'HANDHELD_SETTING(float, port_config_part_pixels, (float)handheld_value("HALO3_PART_PIXELS", 0, 0, 5000, decimal_of) / 100.0f)\n'
        'HANDHELD_SETTING(int, port_config_particles, (int)handheld_value("HALO3_PARTICLES", 1, 0, 2, number_of))\n'
        'HANDHELD_SETTING(int, port_config_particle_budget, (int)handheld_value("HALO3_PARTICLE_BUDGET", 320, 32, 4096, number_of))\n'
        '// HALO3_FP_PARTICLE_SPEED=0..1: the speed of first-person additive particles in the CPU simulation (the muzzle\n'
@@ -2735,8 +2894,14 @@ patch('tu/graphicslibxbox/render_cameras.cpp',
        '        }\n'
        '#endif\n'))
 patch('tu/graphicslibxbox/render_objects_static_lighting.cpp',
+      ('    if (parameters.fade_start_distance > 0.0f && parameters.disappear_distance - parameters.fade_start_distance >\n'
+       '        0.0001f) {\n',
+       '#if !defined(_XBOX) || defined(__clang__)\n    const float whole_distance = parameters.disappear_distance;\n#endif\n'
+       '    if (parameters.fade_start_distance > 0.0f && parameters.disappear_distance - parameters.fade_start_distance >\n'
+       '        0.0001f) {\n'),
       ('#include "render/render_static_lighting_storage.h"\n',
        '#include "render/render_static_lighting_storage.h"\n#if !defined(_XBOX) || defined(__clang__)\n'
+       'extern "C" float __cdecl port_config_object_pixels(int cinematic, int object_type, int has_distance); // HALO3_OBJECT_PIXELS / HALO3_CINEMATIC_PIXELS\n'
        'extern "C" float __cdecl port_config_actor_scale(void); // HALO3_ACTOR_SCALE (patch_arm64.py)\n'
        'extern "C" float __cdecl port_config_shadow_distance_scale(void); // HALO3_SHADOW_DISTANCE_SCALE (patch_arm64.py)\n#endif\n'),
       ('        } else {\n'
@@ -2776,7 +2941,22 @@ patch('tu/graphicslibxbox/render_objects_static_lighting.cpp',
        '    float draw_distance_scale = port_config_draw_distance();\n'
        '    if (draw_distance_scale < 1.0f && (object_type == 0 || object_type == 1 || object_type == 12))\n'
        '        draw_distance_scale = 1.0f;\n'
-       '    distance /= draw_distance_scale;\n'))
+       '    distance /= draw_distance_scale;\n'
+       '    // The shortened distances may not take what is still large in the picture (a Pelican, a wall of crates): an object\n'
+       '    // goes only where it is that many pixels wide, or at its own distance.\n'
+       '    const float least_pixels = port_config_object_pixels(\n'
+       '        render_objects_static_lighting_fade_cinematic(), (int)object_type, fade_end > 0.0f);\n'
+       '    if (least_pixels > 0.0f && fade_end > 0.0f) {\n'
+       '        const float reach = MIN(distance * render_camera_compute_projected_diameter(\n'
+       '            &c_player_view::get_current()->render_projection_state, &object->bounding_center, bounding_radius) /\n'
+       '            least_pixels, whole_distance / draw_distance_scale);\n'
+       '        if (reach > fade_end) {\n'
+       '            fade_start *= reach / fade_end;\n'
+       '            fade_end = reach;\n'
+       '        }\n'
+       '    }\n'
+       '    if (least_pixels > 0.0f) // (those without a distance fade at 30 pixels)\n'
+       '        draw_distance_scale = MAX(draw_distance_scale, MIN(30.0f / least_pixels, 1.0f));\n'))
 # Smooth decorator (grass/ground foliage) fade when HALO3_DECORATOR_SCALE or HALO3_DRAW_DISTANCE shrinks draw distance:
 # widen the vertex-shader fade ramp (fade_start <= 0.35 * fade_end) and disable early_cull_fraction so whole decorator
 # patches never pop in or out abruptly before every grass blade fades smoothly into the ground.
@@ -3788,6 +3968,15 @@ void render_source('''),
        '    free_voice(g_master);\n    g_master = 0;\n    release(g_frame_voices);\n    g_frame_voices = 0;\n'
        '    g_frame_capacity = 0;\n'))
 
+# The sound engine as Gemini rewrote it (2026-12-20, NEON decoder / mixer / reverb; the port's src/audio/): it was
+# written from this script's own output for these files, so it carries every sound patch above and replaces their
+# result. Handheld, first measurement: 0.91 ms per 256-sample block against 2.52, output within 2.9e-06 of the original
+# in its test scenes; the merged engine (with the freeze fix) stays within 7.2e-06 across the sound bench's scenes. A
+# voice stopped mid-frame no longer stays STOPPING (that froze checkpoint reloads; the sound bench's freeze test passes
+# 672 of 672 threaded trials). Edit src/audio/, not the patches above.
+for name in ('xaudio_engine.cpp', 'xma_decoder.c', 'waves_bypass.c', 'xaudio_dsp.c', 'xaudio_dsp.h'):
+    write('port/sdk/audio/' + name, open(os.path.join(SRC, 'audio', name), newline='').read())
+
 patch('port/sdk/runtime/input_linux.c',
       ('static int text_starts_with(const char *s, const char *prefix)\n'
        '{\n'
@@ -4025,8 +4214,32 @@ if os.path.exists(stale):
     subprocess.run(['git', '-C', REPO, 'rm', '-q', '--cached', '--ignore-unmatch', 'port/probe/probe_a64.sh'], check=True)
     os.remove(stale)
     print('removed port/probe/probe_a64.sh')
+# The main thread's CPU work (Codex, 2026-12-20, codex-cpu 925645a..49a61a0 with the fixes from an independent review): a diff against this
+# script's own output, applied last. Mirror copies in 64 KiB chunks claimed by the caller and helpers alike, cheaper
+# slot / BSP / path / resource lookups, inlined VMX loads, shuffles and sweeps, temporary arrays no longer cleared
+# before they are filled. Same results bit for bit in its focused PC checks; one pair of handheld hunts against as35:
+# 62.0 / 59.5 -> 41.9 / 44.4 ms a frame. Edit the diff's files through src/game_cpu.diff. Files it touches that this
+# script did not write go back to HEAD (or away, if new) first, so a second run does not apply it twice: run it on an
+# upstream checkout you do not edit by hand.
+def apply_diff(path):
+    text = open(path, newline='').read()
+    for rel in re.findall(r'^diff --git a/(\S+) b/', text, re.M):
+        if rel in WRITTEN:  # already its patched form from this run
+            continue
+        known = subprocess.run(['git', '-C', REPO, 'cat-file', '-e', 'HEAD:' + rel], capture_output=True).returncode == 0
+        full = os.path.join(REPO, rel)
+        if known:
+            write(rel, head(rel))
+        elif os.path.exists(full):
+            os.remove(full)
+    subprocess.run(['git', '-C', REPO, 'apply', '--whitespace=nowarn', path], check=True)
+    print('applied', os.path.basename(path))
+
+
+apply_diff(os.path.join(SRC, 'game_cpu.diff'))
 # New files enter `git diff` as intent-to-add.
 subprocess.run(['git', '-C', REPO, 'add', '-N', 'port/build/toolchains/aarch64-linux-gnu.cmake', 'port/build/ms-libc-map.sh',
-                'port/sdk/runtime/ms_libc_direct_a64.txt', 'port/sdk/runtime/null_frame_stats.c']
+                'port/sdk/runtime/ms_libc_direct_a64.txt', 'port/sdk/runtime/null_frame_stats.c',
+                'include/cseries/port_optimization.h']
                + ['port/sdk/d3d/' + name for name in GLES_FILES], check=True)
 print('patch_arm64: done')

@@ -6,6 +6,62 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-21: firefights at 22-26 fps, The Covenant's opening at about 28
+
+Our automated firefight test on The Covenant (an autopilot that fights like a player) now averages **38-46 ms a frame**
+in the development build, depending on the run: about 22-26 frames a second. The opening cutscene, with the Pelicans
+in the sky, averages **about 35.8 ms** (about 28 fps). For context, the 2026-12-11 build measured 58-64 ms a frame in
+the same firefight test, on a different day. Three pieces of work got it there:
+
+- **Cheaper shaders.** Shaders are the small programs the graphics chip runs for every vertex and pixel. For some
+  leaves the chip can now skip transparent pixels before it fetches more textures; the vertex shaders unpack some model
+  data directly; and repeated lighting and fog calculations inside a shader are done once. One shortcut uses a simpler
+  surface normal for eligible terrain and characters, which can lose some fine bumps in the lighting;
+  `HALO3_GLES_MESH_NORMALS=0` turns it off.
+- **A rewritten sound engine.** The XMA decoder (XMA is the Xbox 360's audio format), the mixer and the reverb now use
+  NEON, the part of the handheld's Cortex-A53 processor that works on several samples at once. In its first handheld
+  test it took 0.91 ms for each 256-sample block of sound, against 2.52 ms before, with its output within 2.9e-06 of
+  the original. Testing it in real fights found a freeze: a sound stopped (or flushed and restarted) while a frame was
+  collecting its samples could stay "stopping" for ever, and the next checkpoint reload waited on it. With the fix, a
+  test with real threads passed all 672 trials (the old engine failed 484 of them), the build played three 200-second
+  fights to the end with one or two player deaths in each, and its output stays within 7.2e-06 of the original across the test scenes.
+- **A cheaper game thread.** Physics, collision queries and some of the vector maths on the game's main thread were
+  reworked for the A53; some of the console's vector instructions are now built into the code that uses them instead
+  of being called. In focused checks on the PC the results matched the original bit for bit. A review of these changes
+  reproduced six edge cases that behaved differently from the original. Four were fixed before the merge: an error
+  flag that a successful copy could leave set, two lookups that bad input could send out of range, and a wait that now
+  checks again every millisecond. The other three change only the bit pattern of a NaN ("not a number") value in one
+  solver, a floating-point status flag, and how much stack one search uses; the reviewer found no difference in play
+  with ordinary values.
+
+The measurements, each run's average in ms a frame on The Covenant (lower is faster):
+
+| Builds compared | Firefight test | The opening |
+| --- | --- | --- |
+| Before the shader work | 65.3, 57.8 | 61.9 |
+| With the shader work | 61.5, 50.9 | 58.3 |
+| Before the sound engine and game-thread work | 56.1, 51.2, 48.5 | 58.2 |
+| With them, in the same session | 41.0, 40.2, 38.3 | 35.8 |
+| The current build, in two later sessions | 40.1, 43.8, 41.7 and 46.2, 37.7, 40.0 | 35.9 and 35.7 |
+
+The first two rows were measured in one session and the next two in another, alternating the builds; the sessions
+differ in heat and in the route the autopilot takes, so compare rows only in pairs. In the second pair the newer
+build also used 22-35 MiB less memory during the fights.
+
+**Still slow: the first fight.** It still pauses while graphics programs load: in the three latest tests the longest
+frame took about a second (989-1,124 ms). Earlier traces showed about 150 program loads in one burst at about 8 ms
+each. A version that loads each level's programs early, from what it learnt on earlier visits, roughly halved the
+longest frame after a warm-up visit (514-604 ms), but it keeps more memory, and a review found ways it could leave
+parts of the picture out when memory runs short. It is not in the build; we are reworking it.
+
+**Tried and dropped:** ThinLTO with a profile of four PC play sessions, so that the compiler optimises what the game
+runs most. Firefights got slower (41.9 to 51.2 ms a frame on average) and so did the opening (35.9 to 52.8 ms). A
+likely reason: the PC never runs the handheld's ARM-only code, so the compiler treated the hottest handheld code as
+rarely used. The build stays at plain `-O2`.
+
+**In the source now:** the sound engine is `src/audio/`; the game-thread changes are `src/game_cpu.diff`, which
+`tools/patch_arm64.py` applies after its other edits.
+
 ## 2026-12-11: the lighting decoded the way Halo 3 does it, two speedups, and where the GPU's time goes
 
 | Sun and shade by the rocks, 360x360 | The stream at the start of The Covenant | The treeline, enemies ahead |

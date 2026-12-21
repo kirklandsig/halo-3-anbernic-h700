@@ -10,6 +10,13 @@ are under the upstream project's licence, reproduced in UPSTREAM_LICENSE:
 
     Copyright (c) 2026 Aaron Summers, MIT License (Amended)
 
+src/game_cpu.diff changes files of the upstream decompilation, and src/audio/ replaces sound files that
+tools/patch_arm64.py produces from it: both are under the upstream project's licence as well.
+
+src/audio/xma_decoder.c is a C port of FFmpeg 4.4's libavcodec/wmaprodec.c (with parts of wma.c, mdct_template.c,
+fft and float_dsp) and is distributed under FFmpeg's licence, the GNU Lesser General Public License 2.1 or later
+(https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html); its header keeps the original copyright lines.
+
 src/gles_bcn.h's BC7 partition and anchor tables follow the BC7 format specification as Pillow's decoder gives
 them (Pillow: HPND licence, https://github.com/python-pillow/Pillow).
 

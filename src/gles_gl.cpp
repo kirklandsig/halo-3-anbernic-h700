@@ -584,6 +584,10 @@ GLenum client_wait_sync(GLsync sync, GLbitfield flags, GLuint64 timeout)
                               [&] { return g_gl_direct.glClientWaitSync(real_of(sync), flags, timeout); });
 }
 
+// gles_thread_mark: the GL thread's own (without one, the only thread's)
+GLsync g_mark;
+uint32_t g_mark_busy = ~0u;
+
 void wait_sync(GLsync sync, GLbitfield flags, GLuint64 timeout)
 {
     if (!t_defer)
@@ -935,6 +939,39 @@ void gles_thread_drain(void)
     }
     const uint64_t end = __atomic_load_n(&g_q.written, __ATOMIC_ACQUIRE);
     wait_until([end] { return __atomic_load_n(&g_q.done, __ATOMIC_ACQUIRE) >= end; });
+}
+
+void gles_thread_mark(void)
+{
+    const auto mark = [] {
+        const s_gles_funcs &gl = g_stubs ? g_gl_direct : g_gl;
+        if (g_mark != 0)
+            gl.glDeleteSync(g_mark);
+        g_mark = gl.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    };
+    if (t_defer)
+        queue_call(mark, k_id_glFenceSync);
+    else if (!g_stubs)
+        mark();
+}
+
+void gles_thread_mark_look(void)
+{
+    const auto look = [] {
+        const s_gles_funcs &gl = g_stubs ? g_gl_direct : g_gl;
+        const GLenum state = g_mark != 0 ? gl.glClientWaitSync(g_mark, 0, 0) : GL_WAIT_FAILED;
+        if (state == GL_TIMEOUT_EXPIRED || state == GL_ALREADY_SIGNALED || state == GL_CONDITION_SATISFIED)
+            __atomic_store_n(&g_mark_busy, state == GL_TIMEOUT_EXPIRED ? 1u : 0u, __ATOMIC_RELAXED); // (failed: unknown)
+    };
+    if (t_defer)
+        queue_call(look, k_id_glClientWaitSync);
+    else if (!g_stubs)
+        look();
+}
+
+uint32_t gles_thread_mark_busy(void)
+{
+    return __atomic_exchange_n(&g_mark_busy, ~0u, __ATOMIC_RELAXED);
 }
 
 void gles_thread_report(char *text, size_t size)

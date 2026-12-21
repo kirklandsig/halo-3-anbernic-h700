@@ -547,6 +547,12 @@ void gles_thread_post(void (*fn)(void *), const void *args, uint32_t bytes);
 // gles_thread_call(f) for a lambda
 template <typename F> void gles_thread_run(F &f) { gles_thread_call([](void *p) { (*(F *)p)(); }, &f); }
 void gles_thread_report(char *text, size_t size); // the calls since the last report, one line
+// Whether the GPU keeps up, without a wait: mark() at a frame's end puts a fence behind its calls, look() later asks for
+// it when the calls queued so far have run, and busy() is the last look's answer, once: 1 when the GPU was not there yet,
+// 0 when it was (~0: none since the last call). The recording thread's.
+void gles_thread_mark(void);
+void gles_thread_mark_look(void);
+uint32_t gles_thread_mark_busy(void);
 // HALO3_GLES_THREAD_TIMING: names the next glBindFramebuffer for gles_thread_report_passes (kind << 56 | number << 32 |
 // width << 16 | height), and that report: the GL thread's time by pass since the last one, one line ("" without timing)
 void gles_thread_label(uint64_t label);
