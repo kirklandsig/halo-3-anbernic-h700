@@ -16,6 +16,12 @@ Super Mario 3D Land) are in [h700-ports](https://github.com/kirklandsig/h700-por
 **Work in progress on the RG CubeXX.** Gameplay renders at `360x360` and scales 2× to the screen. Menus and
 the pause screen run at `720x720`. Controls, rumble, audio and `MENU + START` to quit work on the handheld.
 
+**December 21 follow-up.** With a 320×320 HUD and a 240×240 scene, two tests averaged
+**30.73 fps** on The Covenant. The slowest stretch of 300 frames averaged **25.25 fps**.
+The updated build with a full menu background averaged **30.15 fps** in a separate run.
+This preset keeps terrain lighting but uses smaller textures. [Captures](docs/DEVLOG.md)
+· [Performance preset](experiments/performance.sh)
+
 **December 21 rendering experiment.** Two 200-second runs on The Covenant averaged **29.95 fps**
 across 9,420 measured frames. They used a 360×360 HUD, a roughly 241×241 scene, simpler lighting
 and shorter scenery ranges. The slowest 300 frames averaged **22.61 fps**. The regular preset still

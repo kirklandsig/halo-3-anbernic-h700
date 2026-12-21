@@ -1511,7 +1511,25 @@
      frame.serial = serial;
      g->frame_serial = serial;
      g_gles_bloom_dropped = g->bloom_every > 1 && serial % g->bloom_every != 0; // (bloom_dropped)
-@@ -8060,7 +8793,6 @@
+@@ -7764,9 +8497,15 @@
+             scene_control(g);
+         g->scene_frame = g->frame_serial;
+         g->scene_depth = d->serial; // (at 100 % too: the last frame's corner ends here)
++        // The main menu samples its animated background in full target
++        // coordinates. Draw it across the whole surface. Leave the gameplay
++        // scale intact for the first scene after choosing a level.
++        static const uint64_t menu = level_key("mainmenu");
++        const uint64_t level = __atomic_load_n(&current_level, __ATOMIC_ACQUIRE);
++        const uint32_t scale = level == menu ? 100u : g->scene_scale;
+         for (uint32_t a = 0; a < 2; a++) {
+-            const uint32_t size = a == 0 ? first->desc.width : first->desc.height, part = (size * g->scene_scale + 50u) / 100u;
+-            d->region[a] = g->scene_scale < 100 && size != 0 ? (part != 0 ? part : 1u) : 0u;
++            const uint32_t size = a == 0 ? first->desc.width : first->desc.height, part = (size * scale + 50u) / 100u;
++            d->region[a] = scale < 100 && size != 0 ? (part != 0 ? part : 1u) : 0u;
+         }
+     }
+     if (d != 0 && d->serial == g->scene_depth) {
+@@ -8060,7 +8799,6 @@
          g_gl.glCopyTexSubImage2D(GL_TEXTURE_2D, (GLint)destination_level, destination_x, destination_y, source_x, source_y,
                                   (GLsizei)width, (GLsizei)height);
          g->shadow.texture[0] = 0; // (unit 0's binding changed)
@@ -1519,7 +1537,7 @@
          return;
      }
      if (same_size && blittable &&
-@@ -8254,11 +8986,7 @@
+@@ -8254,11 +8992,7 @@
      if (sh.sampler_epoch != g->sampler_epoch) {
          sh.sampler_epoch = g->sampler_epoch;
          memset(sh.sampler, 0xff, sizeof(sh.sampler));
@@ -1532,7 +1550,7 @@
      static const GLenum k_swizzle[4] = { GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B,
                                           GL_TEXTURE_SWIZZLE_A };
      for (uint32_t i = 0; i < program->unit_count; i++) {
-@@ -8300,8 +9028,6 @@
+@@ -8300,8 +9034,6 @@
              sh.sampler[u] = sampler;
          }
      }
@@ -1541,7 +1559,7 @@
  }
 
  // What the draw's constant block `binding` holds (the frontend's ring, mapped), or NULL.
-@@ -8392,7 +9118,6 @@
+@@ -8392,7 +9124,6 @@
              g_gl.glBindTexture(GL_TEXTURE_BUFFER, texture);
              sh.texture[b.unit] = k_buffer_texture_serial;
              sh.texture_target[b.unit] = GL_TEXTURE_BUFFER;
@@ -1549,7 +1567,7 @@
          }
          if (g->buffer_texture_serial[b.unit] != buffer->serial || g->buffer_texture_size[b.unit] != size) {
              set_unit(g, b.unit);
-@@ -8861,7 +9586,6 @@
+@@ -8861,7 +9592,6 @@
                  continue;
              g_gl.glBindSampler(unit, g->present_sampler);
              g->shadow.sampler[unit] = g->present_sampler;
@@ -1557,7 +1575,7 @@
          }
          if (memcmp(v, program->scene_set[i], sizeof(v)) != 0) {
              g_gl.glUniform4fv(program->scene_at[i], 1, v);
-@@ -8958,6 +9682,7 @@
+@@ -8958,6 +9688,7 @@
      bind_attributes(g, program);
      bind_phase(5);
      sh.valid = true;
@@ -1565,7 +1583,7 @@
      if (g->profile.level == 4)
          g->profile.cpu.binds += now_ms() - binds;
      return true;
-@@ -9368,6 +10093,7 @@
+@@ -9368,6 +10099,7 @@
      bind_buffers(g, p->program);
      bind_units(g, p->program);
      g_gl.glDispatchCompute(groups_x, groups_y, groups_z);
@@ -1573,7 +1591,7 @@
  }
 
  void op_cmd_memory_barrier(s_gpu_backend *gpu)
-@@ -9411,7 +10137,6 @@
+@@ -9411,7 +10143,6 @@
      set_unit(g, 0);
      g_gl.glBindTexture(image->target, image->name);
      g->shadow.texture[0] = 0;
@@ -1581,7 +1599,7 @@
      if (f.conversion == k_convert_none) {
          g_gl.glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buffer->name);
          g_gl.glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)columns);
-@@ -9851,7 +10576,6 @@
+@@ -9851,7 +10582,6 @@
          sh.sampler[0] = g->helper_sampler;
      }
      sh.texture[0] = 0;
@@ -1589,7 +1607,7 @@
      if (ubo != 0) {
          g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo->name, ubo_offset, ubo_size);
          sh.ubo[0] = 0;
-@@ -9912,7 +10636,6 @@
+@@ -9912,7 +10642,6 @@
      image->name = r[pick].name;
      image->serial = r[pick].serial;
      memset(image->bound_swizzle, 0xff, sizeof(image->bound_swizzle)); // unknown: the next bind sets it
@@ -1597,7 +1615,7 @@
  }
 
  // A same-size rectangle copy of a 2D color image as a pass (k_helper_copy): glCopyImageSubData and glBlitFramebuffer
-@@ -9982,7 +10705,6 @@
+@@ -9982,7 +10711,6 @@
          sh.sampler[0] = g->helper_sampler;
      }
      sh.texture[0] = 0;
@@ -1605,7 +1623,7 @@
      const uint32_t params[4] = { (uint32_t)(sx - dx), (uint32_t)(sy - dy), 0u, 0u };
      g_gl.glUniform4uiv(0, 1, params);
      timer.t4 = timed ? now_ms() : 0.0;
-@@ -10253,7 +10975,6 @@
+@@ -10253,7 +10981,6 @@
              identity_swizzle(src);
              g_gl.glBindSampler(0, g->present_sampler);
              g->shadow.texture[0] = 0;
@@ -1613,7 +1631,7 @@
              g->shadow.sampler[0] = g->present_sampler;
              if (fused && g->pending_gamma.ramp != 0) {
                  g_gl.glBindBufferRange(GL_UNIFORM_BUFFER, 0, g->pending_gamma.ramp->name,
-@@ -10399,7 +11120,9 @@
+@@ -10399,7 +11126,9 @@
  void op_destroy(s_gpu_backend *gpu)
  {
      s_gles *g = self_of(gpu);
@@ -1623,7 +1641,7 @@
          g_gl.glFinish();
          for (uint32_t i = 0; i < g->frames_in_flight; i++) {
              wait_fence(g, g->frames[i]);
-@@ -10412,12 +11135,12 @@
+@@ -10412,12 +11141,12 @@
          g->completed_serial = g->frame_serial + 2u;
          stop_conversions(g);
          collect_retired(g);
@@ -1637,7 +1655,7 @@
          for (uint32_t i = 0; i < k_units; i++)
              if (g->measured[i].name != 0)
                  g_gl.glDeleteTextures(1, &g->measured[i].name);
-@@ -10450,12 +11173,24 @@
+@@ -10450,12 +11179,24 @@
              g_gl.eglDestroySurface(g->display, g->context_surfaces.items[i]);
      g->contexts.release();
      g->context_surfaces.release();
@@ -1666,7 +1684,7 @@
      pthread_mutex_destroy(&g->lock);
      free(g);
  }
-@@ -10567,6 +11302,7 @@
+@@ -10567,6 +11308,7 @@
      }
      pthread_mutex_init(&g->lock, 0);
      pthread_mutex_init(&g->pack_lock, 0);
@@ -1674,7 +1692,7 @@
      pthread_mutex_init(&g->compile.lock, 0);
      pthread_cond_init(&g->compile.wake, 0);
      pthread_cond_init(&g->compile.stopped, 0);
-@@ -10802,10 +11538,13 @@
+@@ -10802,10 +11544,13 @@
      g->handheld_keep_env = env_flag("HALO3_GLES_HANDHELD_KEEP_ENV", false);
      g->handheld_keep_flat = env_uint("HALO3_GLES_HANDHELD_KEEP_FLAT", 16);
      g->handheld_relief = env_float("HALO3_GLES_HANDHELD_RELIEF", 0.5f);
@@ -1688,7 +1706,7 @@
      g->foliage_material = env_flag("HALO3_GLES_FOLIAGE_MATERIAL", g->handheld_opt);
      g->handheld_fog = env_flag("HALO3_GLES_HANDHELD_FOG", false);
      g->handheld_bump = env_flag("HALO3_GLES_HANDHELD_BUMP", false);
-@@ -10946,4 +11685,11 @@
+@@ -10946,4 +11691,11 @@
      return 1;
  }
 

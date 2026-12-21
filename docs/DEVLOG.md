@@ -6,6 +6,25 @@ spots in the Sierra 117 jungle and, from 2026-12-05 evening, at the start of The
 
 ---
 
+## 2026-12-21 — Repeating the 320×320 HUD test
+
+The two Performance runs averaged **30.56 and 30.91 fps**. The 240×240 scene retains
+the ground lighting, with a budget of 192 particles. The HUD and small labels are softer
+than in the 360 variant. The worst frame across these runs took 669 ms at the first fight.
+
+| Smoke by the hillside | Shield warning and terrain |
+| --- | --- |
+| ![Smoke, contacts and the weapon](screenshots/covenant-performance-78.png) | ![Low shield message and ground detail](screenshots/covenant-performance-110.png) |
+
+These are separate display captures. We also found that scaling the main menu scene
+could leave large black rectangles across the animated backdrop. The follow-up patch
+uses the full drawing area for the main menu and keeps scene scaling for play.
+We measured the menu-fixed build separately at **30.15 fps** with a 994 ms worst frame.
+
+[Measurements](PERFORMANCE.md) · [Source and settings](../experiments/)
+
+---
+
 ## 2026-12-21 — Keeping a clearer HUD near 30 fps
 
 Two 240×240 firefight tests averaged 30.35 fps, but small text and ground lighting suffered.

@@ -19,6 +19,8 @@
 
 ## Frame rate (RG CubeXX, last updated 2026-12-21)
 
+- **2026-12-21 follow-up.** The optional 320×320 HUD preset with a 240×240 scene averaged 30.73 fps across 9,720 measured frames on The Covenant. Slowest 300 frames averaged 25.25 fps. The regular launcher is unchanged.
+
 - **2026-12-21 experiment.** See experiments/ for the source diff and settings. In two 200-second CubeXX tests on The Covenant a 360×360 HUD and roughly 241×241 scene averaged 29.95 rendered fps across 9,420 measured frames. Slowest 300 frames averaged 22.61 fps. This experimental preset reduces detail and keeps partial terrain lighting. The regular settings and release status are unchanged.
 
 - **2026-12-21 correction.** On the RG CubeXX at 360×360, six full-scene firefight runs on The Covenant averaged 48.5–56.1 ms per frame (about 18–21 fps). The opening averaged 52.8–58.2 ms (17–19 fps). Build `as39b` at `f36c537` left geometry out. Its 22–26 fps figure is withdrawn. The source now uses integer shifts for two partial vector loads. That restored the scenery in the opening. One 200-second run of the corrected build (`as49`) averaged 19.0 fps with a 1.71-second worst frame after startup. The 30 fps combat target remains open.

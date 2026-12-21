@@ -2,6 +2,20 @@
 
 ## December 21 rendering experiment
 
+**Performance** kept a 320×320 HUD, 240×240 scene and up to 192 particles. Its two tests
+averaged **30.73 rendered fps** across 9,720 frames in 316.27 seconds. Graphics swaps averaged
+30.70 per second and the simulation averaged 29.94 ticks per second. The slowest 300 frames
+averaged **25.25 fps**. Of 154 overlapping 300-frame groups, 107 reached 30 fps.
+[Performance windows](../experiments/performance.csv) include both cx170 and cx175 plus a separate check of the menu fix.
+
+The current patch fixes the animated menu background. On this build, **cx177** averaged
+**30.15 fps** over 4,920 measured frames with the same Performance settings. Graphics swaps
+averaged 30.12 per second and the simulation averaged 29.82 ticks per second. The slowest
+300 frames averaged **20.73 fps**. Frame 388 took **994 ms**, including 643 ms of pipeline
+setup and 113 ms for textures. This run is separate from the two-run averages.
+
+**Balanced** retained a 360×360 HUD, a 67% scene scale and up to 208 particles.
+
 Two matched tests with the [experimental renderer](../experiments/) averaged **29.95 rendered fps**
 and **29.89 graphics swaps per second**. The simulation averaged **29.93 ticks per second**.
 The 36 fps render cap lets a delayed frame catch up. The frame rate still varies significantly.
@@ -12,14 +26,15 @@ The 36 fps render cap lets a delayed frame catch up. The frame rate still varies
 | cx169 | 360 | 67% | 208 | 30.22 | 58.8 ms | 1,298 ms | 22.61 fps |
 | cx171 | 360 | 67% | 208 | 29.69 | 58.3 ms | 539 ms | 24.72 fps |
 | cx170 | 320 | 75% | 192 | 30.56 | 58.4 ms | 669 ms | 25.43 fps |
+| cx175 | 320 | 75% | 192 | 30.91 | 54.5 ms | 460 ms | 25.25 fps |
 
-Each HUD is square. Scene scale is per axis. All four runs use the same ARM64 executable with audio,
+Each HUD is square. Scene scale is per axis. All five runs use the same ARM64 executable with audio,
 the normal CPU and GPU clock limits, and automatic movement and fire on The Covenant. Each run lasts
 200 seconds including loading. We omit the first 300 frames and count complete groups of 60 frames.
 The p99 figure averages each group's 99th percentile. The 300-frame comparisons slide by 60 frames
 within each run. We captured the display in separate tests.
 
-Only cx169 and cx171 share all the same settings. Dividing 9,420 frames by 314.48 seconds gives
+The two Balanced runs, cx169 and cx171, used identical settings. Dividing 9,420 frames by 314.48 seconds gives
 the combined average. **77 of 149** overlapping 300-frame stretches reached 30 fps. Counting instead
 from the 60-frame group containing the first enemy sighting in each run through the end, including
 respawns, gives 30.00 fps. The two tests logged 202 and 242 sighting messages. Several messages can
@@ -29,8 +44,9 @@ Frame 439 of cx169 took 1,298 ms. Setting up 100 pipelines took 697 ms and 78 te
 took 137 ms. In cx171, the corresponding pipeline work took 29 ms, yet frame 435 still took
 539 ms. Reducing shader setup alone will leave a noticeable pause.
 
-The 320 trial also imposed a 128-texel texture limit. Its route produced 165 sighting messages.
-It is difficult to attribute a small advantage to the settings with that change in workload.
+The 320 trials imposed a 128-texel texture limit. The routes produced 165 and 230 sighting messages.
+The rate from the first sighting through the end averaged 30.87 fps. Different fights change the
+workload, so the comparison cannot isolate the effect of any single setting.
 An earlier 240×240 speed test averaged 30.35 fps across two runs but lost HUD clarity and terrain
 shading. The regular 360×360 results below use different graphics settings.
 
